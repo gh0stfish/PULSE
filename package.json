@@ -1,0 +1,23 @@
+{
+  "name": "pulse-npc",
+  "version": "2.1.0",
+  "description": "PULSE: a game-agnostic NPC brain. Personality-driven decisions, memory, emotions, conversations and NPC-initiated contact. No dependencies, no AI API.",
+  "type": "module",
+  "main": "./pulse-index.mjs",
+  "exports": {
+    ".": "./pulse-index.mjs",
+    "./bridge": "./pulse-bridge.mjs",
+    "./packs/*": "./packs/*.mjs",
+    "./*": "./*"
+  },
+  "bin": { "pulse-server": "./bin/pulse-server.mjs" },
+  "files": ["pulse-*.mjs", "!pulse-test*.mjs", "packs/", "bin/", "examples/", "README.md", "API.md", "INTEGRATING.md", "MIGRATION.md"],
+  "scripts": {
+    "test": "node pulse-test-all.mjs",
+    "example": "node examples/maple-street.mjs",
+    "quickstart": "node examples/quickstart.mjs",
+    "server": "node bin/pulse-server.mjs"
+  },
+  "keywords": ["npc", "ai", "game", "personality", "dialogue", "memory", "emotion", "gamedev"],
+  "engines": { "node": ">=18" }
+}

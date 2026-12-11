@@ -1,0 +1,223 @@
+// PULSE SDK: the one class a game talks to.
+//
+//   const pulse = new Pulse({ seed: 'my-game', packs: [myGamePack], time: { hoursPerDay: 24 } });
+//   pulse.registerNpc({ id: 'ava', name: 'Ava' });                       // create (or adopt an existing PULSE 1 profile)
+//   pulse.react('ava', 'stole_bread', { now, lines: 1 });                // -> how Ava reacts to something the player did (your game's actions)
+//   pulse.interact('ava', 'hangout', { now, activity: 'coffee' });       // -> reply + events; PULSE remembers and feels
+//   pulse.startConversation('ava', { now, threadId: 'rough_day' });      // -> node view; then chooseOption(...)
+//   pulse.pollInitiations({ now, availability });                        // -> NPC-initiated contacts
+//   const saved = pulse.exportState();  pulse.importState(saved);        // storage-independent save/load
+//
+// PULSE never touches the game: everything it wants the game to DO comes back as `events` (plain objects). `drainEvents()` returns
+// everything not yet collected. All time is the host's `now` (game hours). All randomness is seeded. Every return value is plain,
+// JSON-safe data, so the same API works over the JSON bridge (pulse-bridge.mjs) from any engine.
+
+import { generateProfile, migrateProfile, validateLibrary, playerOptions, renderPlayerOption } from './pulse-engine.mjs';
+import { createNpcState, serializeNpc, restoreNpc, STATE_VERSION } from './pulse-state.mjs';
+import { EMOTIONS, stimulate, emotionValues, describe, moodOf, absence } from './pulse-emotions.mjs';
+import { ConversationManager, buildThreadLibrary, validateThreads } from './pulse-conversation-manager.mjs';
+import { InitiationPlanner } from './pulse-initiation.mjs';
+import { decideInvitation, decideRequest, reactSocial, decideForgiveness, decideRisk, decideSocialPreference, decideDisagreement, decidePressure, decideProblem, speak, gather } from './pulse-decisions.mjs';
+import { applyInteraction, applyApology, applyGameEvent, shiftRelationship, feel } from './pulse-effects.mjs';
+import { createContent, resolveStimulus, describeContent } from './pulse-content.mjs';
+import { makeClock } from './pulse-time.mjs';
+import { evaluateReaction, opinionOf, attitudeToward, conformity } from './pulse-reactions.mjs';
+import { applyReaction } from './pulse-effects.mjs';
+
+export const PULSE_VERSION = '2.1.0';
+const SOCIAL_INTENTS = ['greet', 'check_in', 'compliment', 'tease', 'ask_advice'];
+const DECISIONS = { risk: decideRisk, social_preference: decideSocialPreference, disagreement: decideDisagreement, pressure: decidePressure, problem: decideProblem, forgiveness: decideForgiveness };
+const json = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+
+export class Pulse {
+  // options: { seed, packs?, content?, time?: { hoursPerDay, slots, fallbackSlot, quietSlots }, threads?, excludeThreads?, excludeCategories?,
+  //            globalMaxPerDay?, initiationRate?, unansweredLimit?, nudgeAfterHours?, endHooks? }
+  constructor(options = {}) {
+    this.seed = options.seed ?? 'pulse';
+    this.content = options.content ?? createContent(options.packs ?? []);
+    if (options.threads) this.content = { ...this.content, threads: options.threads };
+    this.clock = makeClock(options.time ?? {});
+    this.npcs = new Map(); this.events = [];
+    this.conversations = new ConversationManager({ content: this.content, seed: this.seed, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories, endHooks: options.endHooks });
+    this.initiation = new InitiationPlanner({ content: this.content, clock: this.clock, seed: this.seed, globalMaxPerDay: options.globalMaxPerDay, rate: options.initiationRate,
+      unansweredLimit: options.unansweredLimit, nudgeAfterHours: options.nudgeAfterHours, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories });
+    const errs = validateThreads(this.content.threads, this.content.sharedNodes, this.content).errors;
+    if (errs.length) throw new Error('PULSE content has broken threads:\n  ' + errs.slice(0, 10).join('\n  '));
+  }
+
+  // ---------- 1/2. profiles and state ----------
+  // spec: { id, name?, pulse? (existing PULSE profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?, flags?, circumstances? }
+  registerNpc(spec) {
+    if (this.npcs.has(String(spec?.id))) throw new Error(`NPC ${spec.id} is already registered`);
+    const npc = createNpcState(spec, { content: this.content }); this.npcs.set(npc.id, npc); return this.getNpc(npc.id);
+  }
+  removeNpc(id) { this._npc(id); this.npcs.delete(id); return true; }
+  hasNpc(id) { return this.npcs.has(id); }
+  npcIds() { return [...this.npcs.keys()]; }
+  _npc(id) { const n = this.npcs.get(id); if (!n) throw new Error(`Unknown NPC ${id}`); return n; }
+  // Read-only snapshot (a copy): profile, relationship, flags... Memories are available through recall().
+  getNpc(id) { const n = this._npc(id); const { memory, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length }; }
+  // Host-owned values: set the relationship the way your game tracks it (PULSE then builds on it).
+  setRelationship(id, value, trust) { const n = this._npc(id); n.relationship.value = Math.max(0, Math.min(100, value)); if (trust != null) n.relationship.trust = Math.max(0, Math.min(100, trust)); return { ...n.relationship }; }
+  setCircumstances(id, flags) { const c = this._npc(id).circumstances; for (const [k, v] of Object.entries(flags)) { if (v === false || v == null) delete c[k]; else c[k] = v; } return { ...c }; }
+  setFlags(id, flags) { Object.assign(this._npc(id).flags, flags); return { ...this._npc(id).flags }; }
+  _env(opts = {}) {
+    if (typeof opts?.now !== 'number' || !Number.isFinite(opts.now)) throw new Error('`now` (game hours, a number) is required');
+    const env = { availabilityState: 'free', ...opts, content: this.content };
+    env.day ??= this.clock.dayOf(env.now);
+    env.slot ??= this.clock.slotOf(env.hourOfDay ?? this.clock.hourOf(env.now));
+    return env;
+  }
+  _denv(env) { return { now: env.now, seed: this.seed, availability: env.availability, day: env.day, nonce: env.nonce, content: this.content }; }
+  _emit(evts) { this.events.push(...evts); return evts; }
+  drainEvents() { const e = this.events; this.events = []; return e; }
+
+  // ---------- time and content ----------
+  clockInfo(opts) { const env = this._env(opts); return { now: env.now, day: env.day, hour: this.clock.hourOf(env.now), slot: env.slot, quiet: this.clock.isQuiet(env.slot), hoursPerDay: this.clock.hoursPerDay }; }
+  describeContent() { return describeContent(this.content); }
+  playerOptions() { return playerOptions(this.content); }
+  playerLine(intent, context = {}) { return renderPlayerOption(intent, { ...context, content: this.content }); }
+
+  // ---------- reactions: how NPCs respond to what the player DOES ----------
+  // action: an action id from your pack, or { type, label?, tags?, morality?, severity?, victim?, beneficiary? }
+  // opts: { now, lines? (0-5, default 1), context? ({ crowd, selfStanding, victimRelation, danger } or (npcId) => {...}),
+  //         witnessed? (default true), apply? (default true; false = preview), force?, playerName?, victimName?, nonce? }
+  react(id, action, opts) {
+    const npc = this._npc(id), env = this._env(opts);
+    const ctx = typeof opts.context === 'function' ? opts.context(id) : (opts.context?.[id] && typeof opts.context[id] === 'object' && !('crowd' in opts.context) ? opts.context[id] : opts.context);
+    const r = evaluateReaction(npc, action, { ...opts, now: env.now, context: ctx ?? {} }, { content: this.content, seed: this.seed });
+    if (r.followUp && !this.conversations.eligibility(npc, r.followUp, env, 'npc').ok) r.followUp = null;
+    let effects = null;
+    if (opts.apply !== false) {
+      effects = applyReaction(npc, r, env.now);
+      if (['confront', 'report', 'flee', 'thank'].includes(r.behaviour)) this._emit([{ type: 'npc_reaction', npcId: id, at: env.now, action: r.action, reaction: r.reaction, behaviour: r.behaviour, intensity: r.intensity, followUp: r.followUp }]);
+    }
+    return json({ ...r, effects: effects && { relationship: effects.relationshipDelta, trust: effects.trustDelta, emotions: effects.emotionChanges }, applied: !!effects });
+  }
+  // Several NPCs react to the same act (witnesses, a crowd, a whole town). ids: array of NPC ids, or 'all'.
+  // `context` may be a function (npcId) => context, or a map { npcId: context }, so each NPC can have its own standing.
+  reactAll(ids, action, opts) { return (ids === 'all' ? this.npcIds() : ids).map(id => this.react(id, action, opts)); }
+  // How an NPC sees the player overall: { value 0-100, label hostile|cold|neutral|friendly|devoted, trust, sentiment, grievance, warmth }.
+  opinionOf(id, opts) { return opinionOf(this._npc(id), this._env(opts).now); }
+  // Per-NPC attitude overrides for action tags (-100..100), on top of what their personality implies. null removes one.
+  setAttitudes(id, map) { const a = this._npc(id).attitudes; for (const [k, v] of Object.entries(map)) { if (v == null) delete a[k]; else a[k] = Math.max(-100, Math.min(100, v)); } return { ...a }; }
+  // What this NPC thinks of each tag right now, and how much they follow the crowd (-1 contrarian .. 1 conformist).
+  attitudes(id) { const npc = this._npc(id); return { conformity: Math.round(conformity(npc) * 100) / 100, tags: Object.fromEntries(Object.keys(this.content.tagAttitudes).concat(Object.keys(npc.attitudes)).map(t => [t, Math.round(attitudeToward(npc, t, this.content))])) }; }
+
+  // ---------- 3. interactions ----------
+  // intent: hangout | favour | greet | check_in | compliment | tease | ask_advice | apologise
+  // opts: { now, activity?, size?, severity?, sincerity?, availability?, availabilityState?, day?, relationship? (host override) }
+  interact(id, intent, opts) {
+    const npc = this._npc(id), env = this._env(opts), denv = this._denv(env);
+    if (typeof opts.relationship === 'number') npc.relationship.value = Math.max(0, Math.min(100, opts.relationship));
+    this.initiation.markAnswered(npc);
+    let closed = null;
+    if (npc.conversation.active) { closed = this.conversations.abandon(npc, env); if (closed.ok) this._emit(closed.events); }   // a fresh direct interaction closes any open chat
+    let result, effects, events = [];
+    if (intent === 'hangout') result = decideInvitation(npc, { activity: opts.activity, availability: opts.availability }, denv);
+    else if (intent === 'favour') result = decideRequest(npc, { size: opts.size ?? 'small', availability: opts.availability }, denv);
+    else if (SOCIAL_INTENTS.includes(intent)) result = reactSocial(npc, intent, { availability: opts.availability }, denv);
+    else if (intent === 'apologise') {
+      const f = decideForgiveness(npc, { severity: opts.severity ?? 50, sincerity: opts.sincerity ?? 60, hoursSince: opts.hoursSince ?? 12, key: 'apology' }, denv);
+      const outcome = { forgive: 'warm', partial: 'neutral', withhold: 'cold' }[f.choice];
+      const line = speak(npc, 'apologise', outcome, {}, denv);
+      result = { ...line, forgiveness: f }; effects = applyApology(npc, f.choice, opts.sincerity ?? 60, env.now);
+    } else throw new Error(`Unknown intent ${intent}. Known: hangout, favour, ${SOCIAL_INTENTS.join(', ')}, apologise`);
+    if (!effects) effects = applyInteraction(npc, intent, result, env.now);
+    if (result.outcome === 'accept' && intent === 'hangout') events.push({ type: 'plan_agreed', npcId: id, at: env.now, activity: opts.activity ?? null, slot: opts.availability?.suggestedSlot ?? null });
+    if (result.outcome === 'accept' && intent === 'favour') events.push({ type: 'favour_granted', npcId: id, at: env.now, size: opts.size ?? 'small' });
+    if (result.outcome === 'counter' && result.altActivity) events.push({ type: 'activity_suggested', npcId: id, at: env.now, activity: result.altActivity });
+    if (result.forgiveness?.choice === 'forgive') events.push({ type: 'apology_accepted', npcId: id, at: env.now });
+    if (effects.reconciled) events.push({ type: 'conflict_resolved', npcId: id, at: env.now });
+    this._emit(events);
+    return json({ npcId: id, intent, outcome: result.outcome, tone: result.tone ?? null, text: result.text ?? null, altActivity: result.altActivity ?? null,
+      explanation: { score: result.debug?.score ?? null, gates: result.debug?.gates ?? [], bias: result.bias ?? null, forgiveness: result.forgiveness ?? null },
+      effects: { relationship: Math.round(effects.relationshipDelta * 10) / 10, trust: effects.trustDelta, emotions: effects.emotionChanges },
+      relationship: { ...npc.relationship }, emotion: describe(npc.emotions, npc.profile, env.now), events, closedConversation: closed?.ok ? closed.threadId : null });
+  }
+
+  // ---------- 4. decisions without dialogue ----------
+  // kind: risk | social_preference | disagreement | pressure | problem | forgiveness (+ invitation | request via interact)
+  decide(id, kind, situation = {}, opts) {
+    const npc = this._npc(id), env = this._env(opts), fn = DECISIONS[kind]; if (!fn) throw new Error(`Unknown decision kind ${kind}. Known: ${Object.keys(DECISIONS).join(', ')}`);
+    return json(fn(npc, situation, this._denv(env)));
+  }
+
+  // ---------- 5. conversations ----------
+  topics(id, opts) { return this.conversations.topics(this._npc(id), this._env(opts)); }
+  // opts: { now, threadId?, initiator? ('player' | 'npc'), availabilityState?, slot? }. Without threadId PULSE picks a fitting thread.
+  startConversation(id, opts) {
+    const npc = this._npc(id), env = this._env(opts); this.initiation.markAnswered(npc);
+    let threadId = opts.threadId;
+    if (!threadId) { const ok = this.conversations.topics(npc, env).filter(t => t.ok); if (!ok.length) return { ok: false, reason: 'no_suitable_topic' }; threadId = ok[hash(`${this.seed}|${id}|${env.now}`) % ok.length].threadId; }
+    return json(this.conversations.start(npc, threadId, env, { initiator: opts.initiator ?? 'player', fromInitiation: !!opts.fromInitiation }));
+  }
+  currentConversation(id) { return json(this._npc(id).conversation.active); }
+  getConversationView(id, opts) { return json(this.conversations.render(this._npc(id), this._env(opts))); }
+  chooseOption(id, optionId, opts) { const r = this.conversations.choose(this._npc(id), optionId, this._env(opts)); if (r.ok) this._emit(r.events); return json(r); }
+  endConversation(id, opts) { const r = this.conversations.abandon(this._npc(id), this._env(opts)); if (r.ok) this._emit(r.events); return json(r); }
+
+  // ---------- 6. emotions ----------
+  // stimulus: { type, magnitude, effects? }. type is a built-in stimulus or one from a content pack; `effects` defines one inline.
+  updateEmotion(id, stimulus, opts) { const npc = this._npc(id), env = this._env(opts); const r = stimulate(npc.emotions, npc.profile, resolveStimulus(this.content, stimulus), env.now); return { changes: r.changes, state: this.getEmotion(id, env) }; }
+  getEmotion(id, opts) { const npc = this._npc(id), now = this._env(opts).now; return { values: emotionValues(npc.emotions, npc.profile, now), mood: moodOf(npc.emotions, npc.profile, now), ...describe(npc.emotions, npc.profile, now) }; }
+  // Report a gameplay happening (gift, favour_done, promise_made/kept/broken, argument, apology, reconciliation, shared_activity, insult, ignored,
+  // jealousy_trigger, good_news, bad_news, rest, learn_fact, custom, or a custom stimulus name from a pack).
+  recordEvent(id, event, opts) {
+    const npc = this._npc(id), env = this._env(opts), r = applyGameEvent(npc, event, env.now, { stimuli: this.content.stimuli });
+    return json({ ...r, state: { relationship: { ...npc.relationship }, emotion: describe(npc.emotions, npc.profile, env.now) } });
+  }
+  // Call as game time passes: grows loneliness while the player is away and auto-breaks overdue promises. Cheap; safe to call often.
+  tick(id, opts) {
+    const npc = this._npc(id), env = this._env(opts), out = { brokenPromises: [] };
+    if (npc.contact.lastAt != null) absence(npc.emotions, npc.profile, env.now - npc.contact.lastAt, env.now);
+    for (const m of npc.memory.sweepPromises(env.now, opts.graceHours ?? 12)) {
+      out.brokenPromises.push(m.id); this._emit([{ type: 'promise_expired', npcId: id, at: env.now, promiseId: m.data.promiseId }]);
+      if (m.data.by === 'player') { shiftRelationship(npc, -m.importance / 18); feel(npc, 'promise_broken', m.importance * 0.6, env.now); }
+    }
+    return out;
+  }
+  tickAll(opts) { return Object.fromEntries(this.npcIds().map(id => [id, this.tick(id, opts)])); }
+
+  // ---------- 7. initiation ----------
+  // opts: { now, slot?, hourOfDay?, availability?, elapsedHours?, recentMessages? }. Returns [{ npcId, threadId, kind, slot, preview: {text,tone}, reasons, ... }]
+  pollInitiations(opts) {
+    const env = this._env(opts), npcs = [...this.npcs.values()], list = this.initiation.poll(npcs, env);
+    for (const i of list) { const npc = this.npcs.get(i.npcId); i.preview = this.conversations.preview(npc, i.threadId, env); this._emit([{ type: 'npc_initiated', npcId: i.npcId, at: env.now, threadId: i.threadId, kind: i.kind }]); }
+    return json(list);
+  }
+  // Ask one NPC without committing anything (for debugging and tooling): would they reach out now, and which threads are blocked and why?
+  inspectInitiation(id, opts) { const npc = this._npc(id), env = this._env(opts), c = this.initiation.candidates(npc, env); return json({ limits: this.initiation.limits(npc), state: this.initiation.stateOf(npc, env), slot: env.slot, candidates: c.candidates, blocked: c.blocked }); }
+  // The player opened an NPC-initiated message: start that conversation (the NPC speaks first).
+  openInitiation(id, opts) {
+    const npc = this._npc(id), p = npc.initiation.pending, threadId = opts.threadId ?? p?.threadId;
+    if (!threadId) return { ok: false, reason: 'nothing_pending' };
+    return this.startConversation(id, { ...opts, threadId, initiator: 'npc', fromInitiation: true });
+  }
+  pendingInitiation(id) { return json(this._npc(id).initiation.pending); }
+
+  // ---------- 9. memories ----------
+  // query: { now, tags?, kinds?, topic?, limit? }
+  recall(id, query) { return json(this._npc(id).memory.recall(query).map(r => ({ id: r.memory.id, kind: r.memory.kind, summary: r.memory.summary, strength: r.strength, relevance: r.relevance, importance: r.memory.importance, tags: r.memory.tags, data: r.memory.data, at: r.memory.createdAt }))); }
+  facts(id) { return this._npc(id).memory.facts(); }
+  remember(id, spec) { return json(this._npc(id).memory.add(spec)); }
+  memorySummary(id, opts) { return this._npc(id).memory.aggregate(this._env(opts).now); }
+  explain(id, opts) { const npc = this._npc(id), now = this._env(opts).now, g = gather(npc, now); return json({ relationship: g.relationship, trust: g.trust, memory: g.mem, emotions: g.vals, modifiers: g.mods }); }
+
+  // ---------- 8. save / restore ----------
+  exportNpc(id) { return serializeNpc(this._npc(id)); }
+  importNpc(data, { replace = false, now = 0 } = {}) { const npc = restoreNpc(data, { now, content: this.content }); if (this.npcs.has(npc.id) && !replace) throw new Error(`NPC ${npc.id} already registered (pass { replace: true })`); this.npcs.set(npc.id, npc); return this.getNpc(npc.id); }
+  exportState() { return { pulseVersion: PULSE_VERSION, stateVersion: STATE_VERSION, seed: this.seed, packs: [...this.content.packs], npcs: this.npcIds().map(id => this.exportNpc(id)), pendingEvents: json(this.events) }; }
+  importState(state, { now = 0 } = {}) {
+    if (!state || !Array.isArray(state.npcs)) throw new Error('importState: not a PULSE state object');
+    const missing = (state.packs ?? []).filter(p => !this.content.packs.includes(p));
+    if (missing.length) throw new Error(`importState: this save was made with content pack(s) ${missing.join(', ')}; construct Pulse with the same packs`);
+    const restored = state.npcs.map(rec => restoreNpc(rec, { now, content: this.content }));
+    this.npcs.clear(); for (const npc of restored) this.npcs.set(npc.id, npc); this.events = json(state.pendingEvents ?? []);
+    if (state.seed && state.seed !== this.seed) { this.seed = state.seed; this.conversations.seed = state.seed; this.initiation.seed = state.seed; }
+    return this.npcIds();
+  }
+}
+function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+export { generateProfile, migrateProfile, validateLibrary, createNpcState, serializeNpc, restoreNpc, EMOTIONS, buildThreadLibrary };
