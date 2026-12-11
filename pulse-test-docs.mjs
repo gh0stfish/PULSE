@@ -1,0 +1,66 @@
+// Run: node pulse-test-docs.mjs   -> the documentation matches the code: methods, files, events, options, runnable snippets
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { Pulse, BRIDGE_METHODS, definePack } from './pulse-index.mjs';
+import { GAME_EVENT_TYPES } from './pulse-effects.mjs';
+
+let failures = 0, passed = 0;
+const check = (ok, msg) => { if (ok) passed++; else { failures++; console.log('  FAIL:', msg); } };
+const section = (t) => console.log(`\n== ${t} ==`);
+const dir = dirname(fileURLToPath(import.meta.url));
+const read = (f) => readFileSync(join(dir, f), 'utf8');
+const docs = Object.fromEntries(['README.md', 'API.md', 'INTEGRATING.md', 'MIGRATION.md'].map(f => [f, read(f)]));
+const source = readdirSync(dir).filter(f => f.endsWith('.mjs') && !f.startsWith('pulse-test')).map(read).join('\n') + read('packs/hyperton.mjs') + read('examples/fantasy-tavern-pack.mjs');
+const methods = new Set(Object.getOwnPropertyNames(Pulse.prototype));
+
+section('Docs1. Every documented pulse.method() exists');
+{ for (const [f, text] of Object.entries(docs)) {
+    const used = new Set([...text.matchAll(/\bpulse2?\.([a-zA-Z_]+)\(/g)].map(m => m[1]));
+    for (const m of used) check(methods.has(m), `${f}: pulse.${m}() exists`);
+  }
+  for (const m of BRIDGE_METHODS) check(methods.has(m) && !m.startsWith('_'), `bridge method ${m} is a public SDK method`);
+  const apiText = docs['API.md'];
+  for (const m of methods) if (!m.startsWith('_') && m !== 'constructor') check(apiText.includes(m), `API.md mentions ${m}`); }
+
+section('Docs2. Every file the docs point to exists');
+{ const files = new Set(); for (const text of Object.values(docs)) for (const m of text.matchAll(/`((?:[\w-]+\/)*[\w-]+\.(?:mjs|md|gd))`/g)) files.add(m[1]);
+  for (const f of files) if (!/your|my-|save\.json/.test(f)) check(existsSync(join(dir, f)) || existsSync(join(dir, 'examples', f)) || existsSync(join(dir, 'packs', f)), `${f} exists`); }
+
+section('Docs3. Events and event types are real');
+{ const tableTypes = [...docs['API.md'].split('## 10. Events')[1].split('##')[0].matchAll(/^\| `([a-z_]+)`/gm)].map(m => m[1]);
+  check(tableTypes.length >= 10, 'events table parsed');
+  for (const t of tableTypes) check(source.includes(`'${t}'`) || source.includes(`"${t}"`) || source.includes(`type: '${t}'`), `event ${t} is emitted somewhere`);
+  const eventTable = docs['API.md'].split('`recordEvent(id, event, { now })`')[1].split('## 7.')[0];
+  for (const t of GAME_EVENT_TYPES) check(eventTable.includes('`' + t + '`'), `recordEvent type ${t} is documented`); }
+
+section('Docs4. Documented constructor options are read by the code');
+{ const opts = [...docs['API.md'].split('## Constructor')[1].split('## 1.')[0].matchAll(/^\| `(\w+)`/gm)].map(m => m[1]);
+  const sdk = read('pulse-sdk.mjs'); for (const o of opts) check(sdk.includes('options.' + o), `option ${o} is used`); }
+
+section('Docs5. Snippets run');
+{ // README tour, made concrete
+  const pulse = new Pulse({ seed: 'my-game' });
+  pulse.registerNpc({ id: 'ava', name: 'Ava', presetId: 'social_butterfly', relationship: 60 });
+  const reply = pulse.interact('ava', 'hangout', { now: 14, activity: 'coffee' });
+  check(typeof reply.outcome === 'string', 'README tour: interact');
+  check(pulse.recordEvent('ava', { type: 'gift', item: 'scarf', value: 'major' }, { now: 15 }).memoryIds.length === 1, 'README tour: recordEvent');
+  check(Array.isArray(pulse.pollInitiations({ now: 40 })) && pulse.exportState().npcs.length === 1, 'README tour: poll + save');
+  const myGame = definePack({ id: 'my-rpg', activities: { dice: { tags: ['social'], risk: 30, social: 70, phrase: 'play dice at the tavern' } },
+    stimuli: { dragon_sighting: { anxious: 26, stressed: 14 } }, lines: { greet: { warm: { neutral: ['Well met, friend!'] } } } });
+  const p2 = new Pulse({ seed: 'my-rpg', packs: [myGame], time: { hoursPerDay: 24 } }); p2.registerNpc({ id: 'x' });
+  check(p2.interact('x', 'hangout', { now: 14, activity: 'dice' }).outcome, 'README pack snippet');
+  // INTEGRATING space-station pack (threads/patches/sharedNodes elided in the doc)
+  const station = definePack({ id: 'space-station',
+    activities: { zero_g: { tags: ['active', 'adventure'], risk: 55, social: 40, phrase: 'float around in the zero-g lounge' }, hydro: { tags: ['outdoor', 'casual'], risk: 5, social: 45, phrase: 'walk through the hydroponics deck' } },
+    removeActivities: ['hike', 'rooftop'], stimuli: { hull_breach_alarm: { anxious: 30, stressed: 20 } },
+    lines: { greet: { warm: { neutral: ['Hey! Good to see a friendly face on this rock.'] } } }, timePhrases: { tonight: ['after shift change'] },
+    presets: [{ id: 'grizzled_engineer', sliders: { discipline: 85, patience: 30, humour: 60 }, traits: ['blunt', 'work_focused'] }],
+    traits: { claustrophobic: { category: 'Emotional', leans: { confidence: -.3 }, toneBoost: { shy: 8 } } } });
+  const p3 = new Pulse({ packs: [station] }); p3.registerNpc({ id: 'eng', presetId: 'grizzled_engineer' });
+  check(p3.recordEvent('eng', { type: 'hull_breach_alarm' }, { now: 1 }).emotionChanges.anxious > 0, 'INTEGRATING pack snippet');
+  const p4 = new Pulse({ time: { hoursPerDay: 20, slots: [{ id: 'morning', from: 4, to: 9 }, { id: 'afternoon', from: 9, to: 14 }, { id: 'evening', from: 14, to: 18 }], fallbackSlot: 'night', quietSlots: ['night'] } });
+  check(p4.clockInfo({ now: 25 }).slot === 'morning', 'INTEGRATING clock snippet'); }
+
+console.log(`\n${passed} passed, ${failures} failed`);
+if (failures) process.exit(1);

@@ -1,0 +1,311 @@
+# PULSE 2.1 API / SDK reference
+
+Everything a game needs is on one class. Import from the package entry point:
+
+```js
+import { Pulse } from './pulse-index.mjs';
+const pulse = new Pulse({ seed: 'my-game' });
+```
+
+**Conventions**
+
+* `now` (required on almost every call) is the host's clock in **game-hours** (any origin, must not go backwards).
+* Nothing here changes game state. Every method returns data; anything the *game* should do arrives as an **event** (see *Events*).
+* All methods throw `Error` for programmer errors (unknown NPC id, missing `now`, unknown intent). Normal refusals ("that conversation isn't
+  available right now") return `{ ok: false, reason }`.
+* Every return value is a fresh, JSON-safe object, so the same API works unchanged over the JSON bridge (see *Using PULSE from any engine*).
+
+## Constructor
+
+`new Pulse(options?)`
+
+| option | default | meaning |
+|---|---|---|
+| `seed` | `'pulse'` | Seeds every random decision. Same seed + same inputs = same behaviour. |
+| `packs` | `[]` | Content packs applied on top of the core library, in order (see *Content packs*). |
+| `content` | built from `packs` | A prebuilt content object from `createContent(packs)` (share one between instances). |
+| `time` | 24-hour day | Clock options: `{ hoursPerDay, slots: [{ id, from, to }], fallbackSlot, quietSlots }` (see *Time*). |
+| `excludeThreads` | `[]` | Thread ids that must never be used (conversations or initiation). |
+| `excludeCategories` | `[]` | Whole categories to skip, e.g. `['conflict']` for a game with no confrontations. |
+| `threads` | from content | Replace the whole thread library (same shape as `pulse-conversations.mjs`). Usually a pack is simpler. |
+| `globalMaxPerDay` | `8` | Cap on NPC-initiated contacts per game day, across all NPCs. |
+| `initiationRate` | `0.03` | Base eagerness of NPCs to initiate (hourly polling). Raise for chattier worlds. |
+| `unansweredLimit` | `2` | Ignored conversations after which an NPC stops reaching out until the player responds. |
+| `nudgeAfterHours` | `18` | Base delay before an NPC nudges about an unanswered message (scaled by patience). |
+| `endHooks` | built-in | Extra effects when specific threads end: `{ threadId: { good: [['feel', 'comforted', 40]], bad: [['event', { type: 'argument' }]] } }`. |
+
+The constructor validates every conversation thread and throws with a list of problems if any is broken.
+
+## 1. Create / register NPC profiles
+
+`registerNpc(spec)` returns a snapshot of the new NPC.
+
+```js
+pulse.registerNpc({ id: 'ava', name: 'Ava', presetId: 'social_butterfly', relationship: 60 });
+pulse.registerNpc({ id: 'npc_007', name: 'Old Joe', pulse: existingPulse1Profile });   // adopt a PULSE 1 profile unchanged
+```
+
+`spec`: `id` (required, unique), `name`, `pulse` (an existing PULSE profile), or generation inputs `seed`, `presetId`, `personality`
+(sliders, partial allowed), `traits`, `communication`; plus `relationship` (0-100, default 50), `trust` (0-100, default derived from the
+trust slider), `now`. Throws if `id` is already registered.
+
+Related: `hasNpc(id)`, `npcIds()`, `removeNpc(id)`, `getNpc(id)` (snapshot: `id, name, profile, relationship, emotions, contact, conversation,
+initiation, flags, circumstances, memoryCount`), `setRelationship(id, value, trust?)` (let your game own the relationship value),
+`setCircumstances(id, flags)` (see *Circumstances*; `false` clears a flag), `setFlags(id, flags)` (flags gate conversation options).
+
+## 2. Load / 8. Save and restore state
+
+```js
+const save = pulse.exportState();                 // plain JSON-safe object: put it anywhere (file, cloud, database)
+const pulse2 = new Pulse({ seed: 'my-game' });
+pulse2.importState(save);                         // returns the NPC ids
+```
+
+`exportNpc(id)` / `importNpc(data, { replace?, now? })` save and load a single NPC. `exportState()` includes undelivered events.
+Importing replaces all NPCs. PULSE 1 records (`{ id, name, pulse }`) and older saves are migrated automatically (see MIGRATION.md).
+A save records which packs were loaded; importing it into an instance without those packs throws a clear error.
+
+## 3. Send interactions
+
+`interact(id, intent, opts)` returns:
+
+```js
+{ npcId, intent, outcome, tone, text, altActivity,
+  explanation: { score, gates, bias, forgiveness },                // why, for debugging
+  effects: { relationship, trust, emotions },                      // what changed
+  relationship: { value, trust }, emotion: { emotion, intensity, mood, mode, visibility, label },
+  events: [ ... ], closedConversation }                            // closedConversation: thread id if this interaction closed an open chat
+```
+
+| intent | opts | outcomes |
+|---|---|---|
+| `hangout` | `activity` (core: `coffee, movie, gym, hike, party, dinner, gaming, rooftop, walk`, plus any from your packs), `availability` | `accept, decline, reschedule, counter, ask_info, joke, busy, annoyed, no_reply` |
+| `favour` | `size` (`small, medium, large`), `availability` | `accept, decline, counter, ask_info, reschedule, joke, busy, annoyed, no_reply` |
+| `greet, check_in, compliment, tease, ask_advice` | none | `warm, neutral, cold, joke, ask_info, ...` (intent specific) |
+| `apologise` | `severity` (0-100), `sincerity` (0-100), `hoursSince` | `warm` (forgave), `neutral` (partly), `cold` (withheld); `explanation.forgiveness.choice` is `forgive | partial | withhold` |
+
+Common `opts`: `now` (required), `day` (host calendar day), `relationship` (host override of the stored value), `availability`
+(`{ now, proposed, suggestedSlot }` as in PULSE 1). A direct interaction closes any open conversation and counts as the player answering.
+
+The reply is a *decision*: PULSE says "Ava would accept coffee tonight" (and emits `plan_agreed`); the game creates the appointment.
+
+## 4. Request decisions (no dialogue)
+
+`decide(id, kind, situation, { now, day?, nonce? })`
+
+| kind | situation | result |
+|---|---|---|
+| `risk` | `{ risk: 0-100, reward: 0-100, key? }` | `{ choice: 'take' | 'decline', take, probability }` |
+| `social_preference` | `{ key? }` | `{ choice: 'social' | 'solitude', probability, drive }` |
+| `disagreement` | `{ severity: 0-100, key? }` | `{ choice: 'confront' | 'avoid' | 'concede' | 'compromise', probabilities }` |
+| `pressure` | `{ intensity: 0-100, key? }` | `{ choice: 'rise' | 'steady' | 'snap' | 'freeze' | 'crumble', probabilities }` |
+| `problem` | `{ severity, solvable?, ownFault?, key? }` | `{ choice: 'tackle' | 'confront' | 'avoid' | 'delegate' | 'procrastinate', probabilities }` |
+| `forgiveness` | `{ severity, sincerity, hoursSince, key? }` | `{ choice: 'forgive' | 'partial' | 'withhold', probability, factors }` |
+
+`key` distinguishes separate situations on the same day (the same key on the same day returns the same answer). These do **not** change NPC
+state; report what actually happened with `recordEvent` afterwards.
+
+## 5. Start and advance conversations
+
+```js
+pulse.topics('ava', { now })                              // [{ threadId, label, category, ok, reason }]  (player-raised topics)
+let view = pulse.startConversation('ava', { now, threadId: 'rough_day' });   // omit threadId and PULSE picks one that fits
+if (view.ok === false) { /* view.reason: recently_discussed | npc_unavailable | already_in_conversation | relationship_too_low | inappropriate_now | ... */ }
+// view: { conversationId, threadId, nodeId, initiator, npcText, tone, remark, options: [{ id, text, style, intent }], playerLine, ... }
+const step = pulse.chooseOption('ava', view.options[0].id, { now });
+// step.ended === false -> { view, choice: { optionId, style, reaction, outcome, score, factors }, consequences, events }
+// step.ended === true  -> { result: 'good'|'neutral'|'bad'|'abandoned', closingText, tone, consequences, events, followUps, memoryId }
+pulse.endConversation('ava', { now });                    // the player walked away
+pulse.currentConversation('ava');  pulse.getConversationView('ava', { now });
+```
+
+* `opts.initiator`: `'player'` (default; the player raised the topic, `view.playerLine` is their opening line) or `'npc'`.
+* `opts.availabilityState`: `'free' | 'working' | 'busy' | 'sleeping'`; busy/sleeping NPCs refuse.
+* `view.remark` (first node only) is an optional line where the NPC mentions a relevant memory ("thanks again for the book"). Show it before `npcText`.
+* `consequences`: `{ relationshipDelta, trustDelta, emotionChanges }`. Informational: PULSE has already applied them to the NPC.
+* `followUps`: thread ids that naturally continue the topic and are currently allowed.
+* A conversation in progress is part of NPC state, so it survives save/load.
+
+## 6. Update and read emotions
+
+```js
+pulse.updateEmotion('ava', { type: 'work_pressure', magnitude: 70 }, { now });   // { changes, state }
+pulse.getEmotion('ava', { now });   // { values: {happy: 12, ...}, mood, emotion, intensity, mode, visibility, label }
+pulse.recordEvent('ava', { type: 'good_news', magnitude: 60 }, { now });
+pulse.tick('ava', { now });  pulse.tickAll({ now });   // call as time passes: loneliness grows with absence; overdue promises expire
+```
+
+Stimulus types (built in): `compliment, teased_playful, teased_hurtful, insulted, ignored, gift, favour_received, favour_refused, pressure,
+work_pressure, promise_kept, promise_broken, conflict, apology_received, reconciliation, invite_declined, looking_forward, good_news,
+bad_news, jealousy_trigger, shared_activity_good, shared_activity_bad, conversation_good, conversation_neutral, conversation_bad,
+comforted, rest`. `magnitude` is 0-100 (50 typical). Emotions: `happy sad angry anxious excited embarrassed jealous stressed lonely
+frustrated calm disappointed`.
+
+Custom stimuli: register named ones in a pack (`stimuli: { dragon_sighting: { anxious: 26, stressed: 14 } }`) and use them like the built-in
+ones, or describe one inline: `pulse.updateEmotion('ava', { type: 'lost_the_final', magnitude: 70, effects: { sad: 20, frustrated: 15 } }, { now })`.
+Values are the change at magnitude 50; personality scales them.
+
+## Reporting things that happened in your game
+
+`recordEvent(id, event, { now })` turns a game happening into memory, emotion, relationship and trust changes and returns
+`{ memoryIds, emotionChanges, relationshipDelta, trustDelta, state }`.
+
+| `event.type` | payload |
+|---|---|
+| `gift` | `item`, `value: 'minor'|'moderate'|'major'` |
+| `favour_done` | `direction: 'player_did'|'npc_did'`, `size` |
+| `promise_made` | `text`, `by: 'player'|'npc'`, `dueAt` (game-hours), `importance` (`trivial|minor|moderate|major|core` or 0-100); returns `promiseId` |
+| `promise_kept` / `promise_broken` | `promiseId`, (`forgotten: true` for a lapse) |
+| `argument` | `topic`, `severity: 'minor'|'moderate'|'major'` or 0-100 |
+| `apology`, `reconciliation` | `conflictId?`, `sincerity?` |
+| `shared_activity` | `activity`, `enjoyment` (-100..100) |
+| `insult`, `ignored`, `jealousy_trigger` | `severity` / `magnitude`, `cause?` |
+| `good_news`, `bad_news`, `rest` | `magnitude?` |
+| `learn_fact` | `key`, `value`, `confidence?` (e.g. the player's favourite food) |
+| `custom` | `stimulus?: { effects, magnitude }`, `memory?: { kind, summary, importance, tags, ... }`, `relationship?` (delta), `trust?` (delta): anything your game needs |
+| *a pack stimulus name* | `magnitude?`, `relationship?` (delta), e.g. `{ type: 'dragon_sighting', magnitude: 70 }` |
+
+`importance` matters: a forgotten `minor` promise is a small mark; breaking a `major` promise is a betrayal that persists.
+
+## 7. NPC-initiated interactions
+
+```js
+const contacts = pulse.pollInitiations({ now, availability: { ava: 'free', ben: 'working' }, recentMessages: { ava: 3 } });
+// [{ npcId, threadId, kind: 'conversation'|'nudge', slot, score, probability, reasons, preview: { text, tone } }]
+const view = pulse.openInitiation('ava', { now });     // the player opened the message: the NPC speaks first
+pulse.pendingInitiation('ava');                         // { threadId, sentAt } while unanswered
+```
+
+`opts`: `now` (required); `slot` or `hourOfDay` (default: from `now` via the clock); `availability`: a string for everyone, a map `{ npcId: state }`, or
+`(npc) => state` (default: free, sleeping during quiet slots); `elapsedHours` (since your last poll, default 1, scales the chance, so you can
+poll per slot instead of per hour); `recentMessages` (`{ npcId: count }`). Poll as often as you like: the caps below make extra polls
+harmless. Contacts are recorded as delivered when returned; call `openInitiation` or any interaction when the player responds, which
+resets the NPC's unanswered counter. `inspectInitiation(id, { now })` shows, without committing anything, the NPC's limits, the
+threads it would choose from with their scores and reasons, and why every other thread is blocked.
+
+**Circumstances** (`setCircumstances(id, flags)`): facts about the NPC's life that raise specific topics: `badDay` → rough_day,
+`goodNews` → good_news, `needsFavour` → favour_ask, `hasOpportunity` → opportunity (required for that thread). Clear them (`false`) when
+no longer true. Any truthy value works; an object is passed back to your game as `detail` on `opportunity_accepted/declined`.
+
+**Limits**: per-thread cooldowns; per-NPC daily cap (1-3 by personality) and minimum gap (4-12 game-hours); `globalMaxPerDay`; one nudge
+per unanswered message and silence after two ignored conversations; no initiation while sleeping/busy or in a conversation.
+
+## 9. Retrieve memories
+
+```js
+pulse.recall('ava', { now, tags: ['gift'], limit: 3 });        // [{ id, kind, summary, strength, relevance, importance, tags, data, at }]
+pulse.recall('ava', { now, topic: 'hike' });  pulse.recall('ava', { now, kinds: ['promise_broken', 'conflict'] });
+pulse.facts('ava');                                             // { favourite_food: 'ramen', ... }
+pulse.memorySummary('ava', { now });                            // { sentiment, trust, grievance, warmth, unresolvedConflicts, openPromises, ... }
+pulse.remember('ava', { kind: 'positive', summary: 'Won the fair together', importance: 'moderate', now });   // free-form memory
+pulse.explain('ava', { now });                                  // the numbers decisions are currently built on
+```
+
+`recall` options: `tags`, `kinds`, `topic`, `limit` (default 5), `minStrength` (default 5), `touch: true` to refresh what you surface.
+Memory kinds: `conversation topic positive negative promise promise_kept promise_broken gift favour shared_experience conflict apology
+reconciliation`.
+
+## 10. Events for the host game
+
+Events are plain objects, all carrying `type`, `npcId`, `at` (game-hours). They are returned from the call that caused them **and**
+queued; `pulse.drainEvents()` returns and clears everything not yet collected.
+
+| type | meaning | extra fields |
+|---|---|---|
+| `plan_agreed` | the NPC agreed to meet | `activity`, `slot`, `threadId?` |
+| `favour_granted` | the NPC will do the favour the player asked for | `size` |
+| `favour_requested_accepted` | the player agreed to the NPC's request | |
+| `activity_suggested` | the NPC proposed an alternative | `activity` |
+| `apology_accepted` | the NPC forgave the player | |
+| `conflict_resolved` | an open conflict was settled (a conversation, or a forgiven apology) | `threadId?` |
+| `help_offered` | the player offered help in a conversation | `threadId` |
+| `opportunity_accepted` / `opportunity_declined` | response to the NPC's opportunity | `detail` (your `hasOpportunity` value) |
+| `promise_expired` | an open promise passed its due time | `promiseId` |
+| `npc_initiated` | the NPC reached out | `threadId`, `kind` |
+| `conversation_ended` | a conversation finished | `threadId`, `result` |
+
+Threads from your packs can emit any event type of their own (`emit: { type: 'quest_offered', quest: 'wolves' }`); it arrives with
+`npcId`, `threadId` and `at` added.
+
+PULSE never grants the favour, books the plan or unlocks the job: it only reports the decision.
+
+## 11. Content packs
+
+```js
+import { Pulse, definePack } from './pulse-index.mjs';
+const pack = definePack({ id: 'my-game', activities: { ... }, threads: [ ... ], lines: { ... }, stimuli: { ... } });
+const pulse = new Pulse({ packs: [pack] });
+pulse.describeContent();   // { packs, activities, threads, presets, traits, customStimuli, intents }
+```
+
+| pack field | meaning |
+|---|---|
+| `id` | required |
+| `activities` | `{ id: { tags, risk 0-100, social 0-100, phrase } }` (`phrase` fills `{activity}`, e.g. "play dice at the tavern") |
+| `removeActivities` | ids to remove; conversation options that propose them are removed too |
+| `threads` / `removeThreads` | conversation threads to add or replace / remove |
+| `threadPatches` | `{ id: { chain?, initiate?, affinity? } }`: chains are appended, the rest merged |
+| `sharedNodes` | add or replace shared nodes (`_make_plans`, `_ask_favour`, `_end_good`, ...) |
+| `lines` | `{ intent: { outcome: { tone: [lines] } } }`: replaces those cells of the reply library (`_general` for busy/annoyed) |
+| `playerOptions`, `timePhrases`, `defaults`, `emoji` | player wordings, `{time}` phrases, fallback phrases, emoji per tone |
+| `presets`, `traits` | new personality presets (same id replaces) and traits (format: `pulse-data.mjs`) |
+| `stimuli` | custom emotional events `{ name: { emotion: delta } }` |
+| `remarks` | how NPCs mention memories `{ memoryKind: { tone: 'line' } }` |
+
+`definePack` validates and throws with the field name on mistakes. The core library and other `Pulse` instances are never modified.
+Bundled: `packs/hyperton.mjs` (the original setting). Example: `examples/fantasy-tavern-pack.mjs`.
+
+## 12. Time
+
+`new Pulse({ time: { hoursPerDay = 24, slots, fallbackSlot = 'night', quietSlots = ['night'] } })`. Slots are `[from, to)` hour ranges;
+the defaults are morning 6-12, afternoon 12-18, evening 18-23, night otherwise. Quiet slots never get NPC-initiated messages and default
+to `sleeping`. `pulse.clockInfo({ now })` returns `{ now, day, hour, slot, quiet, hoursPerDay }`. `makeClock(options)` is exported for
+hosts that want the same arithmetic.
+
+## 13. Using PULSE from any engine (JSON bridge and server)
+
+```js
+import { createBridge } from './pulse-index.mjs';
+const bridge = createBridge(pulse);
+bridge.handle({ id: 1, method: 'interact', args: ['ava', 'greet', { now: 14 }] });   // -> { id: 1, ok: true, result: {...} }
+bridge.handleText('{"id":2,"method":"npcIds"}');                                     // text in, text out
+```
+
+Requests: `{ id?, method, args: [...] }` or an array of them (batch). Responses: `{ id, ok: true, result }` or `{ id, ok: false, error }`; errors
+never throw. Callable methods: every public SDK method (`BRIDGE_METHODS`), plus `ping` and `methods`.
+
+`bin/pulse-server.mjs` serves a bridge over HTTP (`POST /rpc`, `GET /health`) or stdio (`--stdio`, one JSON message per line). Options:
+`--port 7777 --host 127.0.0.1 --seed s --pack name-or-path (repeatable) --hours-per-day 24 --load save.json`. See INTEGRATING.md for
+Godot and Unity snippets.
+
+## Lower-level modules
+
+Exported from `pulse-index.mjs` for hosts that want finer control: `NpcMemory`, the emotion functions (`stimulate`, `emotionValues`,
+`describeEmotion`, `expression`, ...), `evaluateStyle` / `styleTendencies` / `toneToStyles` / `styleToTone` / `describeCompatibility`,
+`decisions.*`, `effects.*`, `ConversationManager`, `validateThreads`, `InitiationPlanner`, `createContent`, `definePack`, `makeClock`,
+`createBridge`, plus PULSE 1's `generateProfile`, `respond`, `renderOutcome`, `toneScores`, `makeRng`, `validateLibrary(content?)`. Lower-level
+functions take an optional `content` (in `respond`'s context, `generateProfile`'s options, `toneScores`' third argument) and default to the
+core library. See the header comment of each `pulse-*.mjs` file for its function list.
+
+## Data structures
+
+**NPC record** (`exportNpc`): `{ stateVersion, id, name, profile, relationship: { value, trust }, emotions: { v, at }, memory, contact: {
+lastAt }, conversation: { active, log, seq }, initiation: { lastAt, lastByThread, day, sentToday, pending, unanswered, nudged }, flags,
+circumstances }`. `profile` is the unchanged PULSE 1 profile `{ version, presetId, personality, traits, communication }`.
+
+**Memory**: `{ id, kind, subject, summary, importance, valence, tags, topic, data, halfLife, createdAt, touchedAt, strength, recalls }`.
+
+**Thread** (library format, unchanged; new optional `initiate` fields documented in `pulse-conversations-extra.mjs`): `{ id, category,
+initiate: { weight, minRel, maxRel, slots, cooldownHours, needs, traitBoost, mood, kind, emotions?, emotionBoost?, memory?, memoryBoost?,
+maxRelWhen?, circumstances?, requireCircumstance?, circumstanceBoost? }, affinity, light?, playerTopic: { label, lines, minRel }, entry: { npc, player },
+chain, nodes }`. `light: true` marks small talk that an angry NPC refuses (default: categories `small_talk`, `plans`, `affection`). Options support
+`requires: { rel: [min, max], flag, notFlag, trait }`, `rel` (relationship change when chosen), `set` (flags), `emit` (an event); nodes support
+`set`, `emit` and, on end nodes, `rel`.
+
+## Integration examples
+
+* `examples/quickstart.mjs`: the whole API in about 40 lines.
+* `examples/maple-street.mjs`: a fictional cozy-town game that owns its clock, calendar, coins and inbox, and uses PULSE only through
+  the SDK and events (plan → calendar entry, favour → coins), with its own small pack.
+* `examples/fantasy-tavern-pack.mjs`: a content pack using every pack feature.
+* `examples/godot/pulse_client.gd`: a Godot 4 autoload that talks to `bin/pulse-server.mjs`.
