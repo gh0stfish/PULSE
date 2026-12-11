@@ -8,6 +8,7 @@
 //   applyGameEvent(npc, event, now, { stimuli })     gift, favour_done, promise_*, argument, apology, reconciliation, shared_activity,
 //                                                    insult, ignored, jealousy_trigger, good_news, bad_news, rest, learn_fact, custom,
 //                                                    or the name of a custom stimulus from a content pack
+//   applyReaction(npc, reaction, now)                make a reaction (pulse-reactions evaluateReaction) stick
 //   shiftRelationship / shiftTrust / feel            small building blocks
 
 import { stimulate } from './pulse-emotions.mjs';
@@ -70,6 +71,26 @@ export function applyStyleConsequence(npc, ev, now, threadId = null) {
     summary: `${ev.style} remark (${ev.reaction})${threadId ? ' in ' + threadId : ''}`, tags: ['style', ev.style, ev.reaction, ...(threadId ? [threadId] : [])],
     data: { style: ev.style, reaction: ev.reaction, threadId } }).id);
   npc.contact.lastAt = now;
+  return out;
+}
+
+// ---------- reactions to player actions ----------
+const REACTION_FEEL = {
+  approve: { happy: 6 }, amused: { happy: 5, excited: 3 }, gleeful: { happy: 10, excited: 6 }, grateful: { happy: 14, calm: 4 },
+  disapprove: { disappointed: 8, frustrated: 4 }, outraged: { angry: 16, frustrated: 6 }, fearful: { anxious: 18, stressed: 6 }, hurt: { sad: 14, angry: 6, disappointed: 6 },
+};
+export function applyReaction(npc, r, now) {
+  const out = acc(), sev = (r.severity ?? 50) / 100, k = r.witnessed === false ? 0.5 : 1;
+  out.relationshipDelta = shiftRelationship(npc, scaleRel(npc, r.stance * 0.045 * (0.5 + sev) * k));
+  if (REACTION_FEEL[r.reaction]) out.emotionChanges = feel(npc, { type: 'reaction:' + r.reaction, effects: REACTION_FEEL[r.reaction] }, Math.min(100, r.intensity * k * 1.2), now);
+  if (r.personal === 'victim' && r.stance < 0) out.trustDelta = shiftTrust(npc, trustDelta(npc, 'rude', r.intensity));
+  if (r.reaction === 'grateful') out.trustDelta = shiftTrust(npc, trustDelta(npc, 'helped', r.intensity));
+  if (r.reaction !== 'indifferent' || r.severity >= 60) {
+    out.memoryIds.push(npc.memory.add({ kind: r.stance >= 0 ? 'positive' : 'negative', now, valence: clamp(r.stance, -100, 100),
+      importance: clamp(15 + sev * 45 + (r.reaction === 'hurt' || r.reaction === 'grateful' ? 20 : 0)) * (r.witnessed === false ? 0.7 : 1),
+      summary: `${r.witnessed === false ? 'Heard about' : 'Saw'} the player: ${r.action} (${r.reaction})`, topic: r.action,
+      tags: ['action', r.action, r.reaction, ...r.tags, r.witnessed === false ? 'hearsay' : 'witnessed'], data: { action: r.action, reaction: r.reaction, stance: r.stance } }).id);
+  }
   return out;
 }
 

@@ -2,6 +2,7 @@
 //
 //   const pulse = new Pulse({ seed: 'my-game', packs: [myGamePack], time: { hoursPerDay: 24 } });
 //   pulse.registerNpc({ id: 'ava', name: 'Ava' });                       // create (or adopt an existing PULSE 1 profile)
+//   pulse.react('ava', 'stole_bread', { now, lines: 1 });                // -> how Ava reacts to something the player did (your game's actions)
 //   pulse.interact('ava', 'hangout', { now, activity: 'coffee' });       // -> reply + events; PULSE remembers and feels
 //   pulse.startConversation('ava', { now, threadId: 'rough_day' });      // -> node view; then chooseOption(...)
 //   pulse.pollInitiations({ now, availability });                        // -> NPC-initiated contacts
@@ -20,6 +21,8 @@ import { decideInvitation, decideRequest, reactSocial, decideForgiveness, decide
 import { applyInteraction, applyApology, applyGameEvent, shiftRelationship, feel } from './pulse-effects.mjs';
 import { createContent, resolveStimulus, describeContent } from './pulse-content.mjs';
 import { makeClock } from './pulse-time.mjs';
+import { evaluateReaction, opinionOf, attitudeToward, conformity } from './pulse-reactions.mjs';
+import { applyReaction } from './pulse-effects.mjs';
 
 export const PULSE_VERSION = '2.1.0';
 const SOCIAL_INTENTS = ['greet', 'check_in', 'compliment', 'tease', 'ask_advice'];
@@ -74,6 +77,32 @@ export class Pulse {
   describeContent() { return describeContent(this.content); }
   playerOptions() { return playerOptions(this.content); }
   playerLine(intent, context = {}) { return renderPlayerOption(intent, { ...context, content: this.content }); }
+
+  // ---------- reactions: how NPCs respond to what the player DOES ----------
+  // action: an action id from your pack, or { type, label?, tags?, morality?, severity?, victim?, beneficiary? }
+  // opts: { now, lines? (0-5, default 1), context? ({ crowd, selfStanding, victimRelation, danger } or (npcId) => {...}),
+  //         witnessed? (default true), apply? (default true; false = preview), force?, playerName?, victimName?, nonce? }
+  react(id, action, opts) {
+    const npc = this._npc(id), env = this._env(opts);
+    const ctx = typeof opts.context === 'function' ? opts.context(id) : (opts.context?.[id] && typeof opts.context[id] === 'object' && !('crowd' in opts.context) ? opts.context[id] : opts.context);
+    const r = evaluateReaction(npc, action, { ...opts, now: env.now, context: ctx ?? {} }, { content: this.content, seed: this.seed });
+    if (r.followUp && !this.conversations.eligibility(npc, r.followUp, env, 'npc').ok) r.followUp = null;
+    let effects = null;
+    if (opts.apply !== false) {
+      effects = applyReaction(npc, r, env.now);
+      if (['confront', 'report', 'flee', 'thank'].includes(r.behaviour)) this._emit([{ type: 'npc_reaction', npcId: id, at: env.now, action: r.action, reaction: r.reaction, behaviour: r.behaviour, intensity: r.intensity, followUp: r.followUp }]);
+    }
+    return json({ ...r, effects: effects && { relationship: effects.relationshipDelta, trust: effects.trustDelta, emotions: effects.emotionChanges }, applied: !!effects });
+  }
+  // Several NPCs react to the same act (witnesses, a crowd, a whole town). ids: array of NPC ids, or 'all'.
+  // `context` may be a function (npcId) => context, or a map { npcId: context }, so each NPC can have its own standing.
+  reactAll(ids, action, opts) { return (ids === 'all' ? this.npcIds() : ids).map(id => this.react(id, action, opts)); }
+  // How an NPC sees the player overall: { value 0-100, label hostile|cold|neutral|friendly|devoted, trust, sentiment, grievance, warmth }.
+  opinionOf(id, opts) { return opinionOf(this._npc(id), this._env(opts).now); }
+  // Per-NPC attitude overrides for action tags (-100..100), on top of what their personality implies. null removes one.
+  setAttitudes(id, map) { const a = this._npc(id).attitudes; for (const [k, v] of Object.entries(map)) { if (v == null) delete a[k]; else a[k] = Math.max(-100, Math.min(100, v)); } return { ...a }; }
+  // What this NPC thinks of each tag right now, and how much they follow the crowd (-1 contrarian .. 1 conformist).
+  attitudes(id) { const npc = this._npc(id); return { conformity: Math.round(conformity(npc) * 100) / 100, tags: Object.fromEntries(Object.keys(this.content.tagAttitudes).concat(Object.keys(npc.attitudes)).map(t => [t, Math.round(attitudeToward(npc, t, this.content))])) }; }
 
   // ---------- 3. interactions ----------
   // intent: hangout | favour | greet | check_in | compliment | tease | ask_advice | apologise

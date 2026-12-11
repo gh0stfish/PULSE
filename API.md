@@ -65,6 +65,49 @@ pulse2.importState(save);                         // returns the NPC ids
 Importing replaces all NPCs. PULSE 1 records (`{ id, name, pulse }`) and older saves are migrated automatically (see MIGRATION.md).
 A save records which packs were loaded; importing it into an instance without those packs throws a clear error.
 
+## 2b. Reactions to player actions
+
+The core of PULSE for most games: your game reports what the player did; each NPC reacts in its own way.
+
+```js
+pulse.react('baker', 'picked_lock', { now, lines: 1, context: { crowd: townStanding, selfStanding: bakerStanding } });
+pulse.react('baker', { type: 'kicked_dog', tags: ['violence'], morality: -80, severity: 60 }, { now, lines: 0 });   // inline action
+pulse.reactAll(['baker', 'mayor', 'kid'], 'picked_lock', { now, lines: 1, context: (id) => ({ crowd: townStanding, selfStanding: standings[id] }) });
+```
+
+`action`: an id from your pack's `actions`, or `{ type, label?, tags?, morality? (-100..100, default 0), severity? (0-100, default 50),
+victim? (an NPC id or a name), beneficiary? (an NPC id) }`. An object with the `type` of a pack action overrides its fields.
+
+`opts`: `now` (required); `lines` (0-5, default 1); `context` (an object, a map `{ npcId: context }`, or `(npcId) => context`) with any of
+`crowd` (-100..100, how the community sees the player), `selfStanding` (-100..100, how the community sees this NPC), `victimRelation`
+(-100..100, how this NPC feels about the victim), `danger` (0-100); `witnessed` (default `true`; `false` = heard about it, weaker);
+`apply` (default `true`; `false` previews without changing anything); `force` (always speak when `lines > 0`); `playerName`,
+`victimName` (fill `{player}`, `{victim}`); `nonce` (a different roll for the same moment).
+
+Returns:
+
+```js
+{ npcId, action, tags, reaction, stance, intensity, behaviour, speaks, lines: [...], tone, severity, morality,
+  personal: 'victim' | 'beneficiary' | null, witnessed, seenBefore, followUp, factors: [[name, points], ...],
+  effects: { relationship, trust, emotions } | null, applied }
+```
+
+| field | values |
+|---|---|
+| `reaction` | `approve, amused, indifferent, disapprove, outraged, fearful, gleeful, grateful, hurt` |
+| `stance` / `intensity` | -100..100 (how they feel about the player doing it) / 0-100 (how strongly) |
+| `behaviour` | `praise, laugh, ignore, judge, report, confront, avoid, flee, celebrate, thank`: what your game might have them do |
+| `speaks`, `lines` | whether this NPC comments at all (personality and intensity decide), and up to `lines` distinct lines in their voice |
+| `seenBefore` | how many times this NPC already reacted to this action type |
+| `followUp` | a conversation thread id if your pack maps this reaction to one (`reactionFollowUps`) and it is available now |
+| `factors` | why: morality, each tag attitude, personal, victim, relationship, history, crowd, schadenfreude, mood, whim |
+
+`confront`, `report`, `flee` and `thank` behaviours are also queued as `npc_reaction` events (only when `apply` is on).
+
+Related: `opinionOf(id, { now })` → `{ value 0-100, label: hostile|cold|neutral|friendly|devoted, trust, sentiment, grievance, warmth }`
+(handy if your game wants to build a reputation score out of individual opinions); `setAttitudes(id, { crime: 60, kindness: null })`
+(per-NPC overrides on top of personality, -100..100; `null` removes); `attitudes(id)` → `{ conformity, tags: { tag: attitude } }`.
+
 ## 3. Send interactions
 
 `interact(id, intent, opts)` returns:
@@ -221,6 +264,7 @@ queued; `pulse.drainEvents()` returns and clears everything not yet collected.
 | `help_offered` | the player offered help in a conversation | `threadId` |
 | `opportunity_accepted` / `opportunity_declined` | response to the NPC's opportunity | `detail` (your `hasOpportunity` value) |
 | `promise_expired` | an open promise passed its due time | `promiseId` |
+| `npc_reaction` | an NPC reacted to an action with a behaviour your game should carry out (`confront`, `report`, `flee`, `thank`) | `action`, `reaction`, `behaviour`, `intensity`, `followUp` |
 | `npc_initiated` | the NPC reached out | `threadId`, `kind` |
 | `conversation_ended` | a conversation finished | `threadId`, `result` |
 
@@ -251,6 +295,11 @@ pulse.describeContent();   // { packs, activities, threads, presets, traits, cus
 | `presets`, `traits` | new personality presets (same id replaces) and traits (format: `pulse-data.mjs`) |
 | `stimuli` | custom emotional events `{ name: { emotion: delta } }` |
 | `remarks` | how NPCs mention memories `{ memoryKind: { tone: 'line' } }` |
+| `actions` | what the player can do: `{ id: { label?, tags, morality -100..100, severity 0-100 } }` |
+| `tagAttitudes` | how personality feels about a tag: `{ tag: { sliders: { slider: points }, traits: { trait: points } } }` (adds or replaces) |
+| `reactionLines` | `{ reaction: { tone: [lines] } }`: replaces generic reaction lines |
+| `reactionLinesByTag` / `reactionLinesByAction` | `{ tag-or-action: { reaction: { tone: [lines] } } }`: preferred over generic lines |
+| `reactionFollowUps` | `{ reaction: threadId }`: a conversation to offer after that reaction |
 
 `definePack` validates and throws with the field name on mistakes. The core library and other `Pulse` instances are never modified.
 Bundled: `packs/hyperton.mjs` (the original setting). Example: `examples/fantasy-tavern-pack.mjs`.

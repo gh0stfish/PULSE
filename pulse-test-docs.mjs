@@ -45,6 +45,11 @@ section('Docs5. Snippets run');
   const reply = pulse.interact('ava', 'hangout', { now: 14, activity: 'coffee' });
   check(typeof reply.outcome === 'string', 'README tour: interact');
   check(pulse.recordEvent('ava', { type: 'gift', item: 'scarf', value: 'major' }, { now: 15 }).memoryIds.length === 1, 'README tour: recordEvent');
+  const townStanding = -20, pickedLock = { type: 'picked_lock', label: 'picking a lock', tags: ['crime'], morality: -40, severity: 40 };
+  ['joe', 'mo'].forEach(id => pulse.registerNpc({ id }));
+  check(typeof pulse.react('ava', pickedLock, { now: 10, lines: 1, context: { crowd: townStanding } }).reaction === 'string', 'README tour: react');
+  check(pulse.reactAll(['ava', 'joe', 'mo'], pickedLock, { now: 10, lines: 1 }).length === 3, 'README tour: reactAll');
+  pulse.removeNpc('joe'); pulse.removeNpc('mo');
   check(Array.isArray(pulse.pollInitiations({ now: 40 })) && pulse.exportState().npcs.length === 1, 'README tour: poll + save');
   const myGame = definePack({ id: 'my-rpg', activities: { dice: { tags: ['social'], risk: 30, social: 70, phrase: 'play dice at the tavern' } },
     stimuli: { dragon_sighting: { anxious: 26, stressed: 14 } }, lines: { greet: { warm: { neutral: ['Well met, friend!'] } } } });
@@ -52,12 +57,15 @@ section('Docs5. Snippets run');
   check(p2.interact('x', 'hangout', { now: 14, activity: 'dice' }).outcome, 'README pack snippet');
   // INTEGRATING space-station pack (threads/patches/sharedNodes elided in the doc)
   const station = definePack({ id: 'space-station',
+    actions: { vented_airlock: { label: 'venting an airlock', tags: ['violence', 'daring'], morality: -70, severity: 80 }, fixed_reactor: { label: 'fixing the reactor', tags: ['hard_work'], morality: 50, severity: 60 } },
+    reactionLinesByTag: { violence: { fearful: { neutral: ['Not the airlock, not the airlock...'] } } },
     activities: { zero_g: { tags: ['active', 'adventure'], risk: 55, social: 40, phrase: 'float around in the zero-g lounge' }, hydro: { tags: ['outdoor', 'casual'], risk: 5, social: 45, phrase: 'walk through the hydroponics deck' } },
     removeActivities: ['hike', 'rooftop'], stimuli: { hull_breach_alarm: { anxious: 30, stressed: 20 } },
     lines: { greet: { warm: { neutral: ['Hey! Good to see a friendly face on this rock.'] } } }, timePhrases: { tonight: ['after shift change'] },
     presets: [{ id: 'grizzled_engineer', sliders: { discipline: 85, patience: 30, humour: 60 }, traits: ['blunt', 'work_focused'] }],
     traits: { claustrophobic: { category: 'Emotional', leans: { confidence: -.3 }, toneBoost: { shy: 8 } } } });
   const p3 = new Pulse({ packs: [station] }); p3.registerNpc({ id: 'eng', presetId: 'grizzled_engineer' });
+  check(p3.react('eng', 'vented_airlock', { now: 2, lines: 1, force: true }).lines.length === 1, 'INTEGRATING pack actions');
   check(p3.recordEvent('eng', { type: 'hull_breach_alarm' }, { now: 1 }).emotionChanges.anxious > 0, 'INTEGRATING pack snippet');
   const p4 = new Pulse({ time: { hoursPerDay: 20, slots: [{ id: 'morning', from: 4, to: 9 }, { id: 'afternoon', from: 9, to: 14 }, { id: 'evening', from: 14, to: 18 }], fallbackSlot: 'night', quietSlots: ['night'] } });
   check(p4.clockInfo({ now: 25 }).slot === 'morning', 'INTEGRATING clock snippet'); }

@@ -11,6 +11,7 @@
 export const BRIDGE_METHODS = Object.freeze([
   'registerNpc', 'removeNpc', 'hasNpc', 'npcIds', 'getNpc', 'setRelationship', 'setCircumstances', 'setFlags', 'drainEvents',
   'clockInfo', 'describeContent', 'playerOptions', 'playerLine',
+  'react', 'reactAll', 'opinionOf', 'setAttitudes', 'attitudes',
   'interact', 'decide',
   'topics', 'startConversation', 'currentConversation', 'getConversationView', 'chooseOption', 'endConversation',
   'updateEmotion', 'getEmotion', 'recordEvent', 'tick', 'tickAll',

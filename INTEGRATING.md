@@ -3,6 +3,7 @@
 PULSE is the *brain*; your game is the *body*. Your game owns the clock, the map, the UI, the economy and the save files. PULSE owns
 what NPCs think, feel, remember, say and want, and tells your game about it through return values and **events**.
 
+0. [Choose your depth](#0-choose-your-depth)
 1. [Pick how your game talks to PULSE](#1-pick-how-your-game-talks-to-pulse)
 2. [Feed it time](#2-feed-it-time)
 3. [Register NPCs](#3-register-npcs)
@@ -11,6 +12,29 @@ what NPCs think, feel, remember, say and want, and tells your game about it thro
 6. [Make it fit your world: content packs](#6-make-it-fit-your-world-content-packs)
 7. [Save and load](#7-save-and-load)
 8. [Checklist](#8-checklist)
+
+## 0. Choose your depth
+
+PULSE scales with how much your NPCs need to do. Use only the layer your game needs; the others stay out of the way.
+
+* **NPCs that fill the world** (a detective town, an open-world city): define your game's actions and call `react` / `reactAll` when the
+  player does something. Use `lines: 0` to drive animations and AI, `lines: 1` for barks, `lines: 2-5` for the occasional comment.
+  Keep reputation systems (town standing, faction rep, wanted levels) in your game and pass them in as `context`.
+* **NPCs with relationships** (an RPG companion, a shopkeeper who remembers you): add `recordEvent` for gifts, promises and fights, and
+  `interact` for invitations and favours.
+* **NPCs you live with** (a life sim): add conversations, NPC-initiated messages and the time loop.
+
+```js
+// A world-filling game, the whole integration:
+const pulse = new Pulse({ seed: 'my-game', packs: [myActions] });
+for (const npc of townsfolk) pulse.registerNpc({ id: npc.id, presetId: npc.archetype });
+function onPlayerAction(actionId, witnesses) {
+  for (const r of pulse.reactAll(witnesses, actionId, { now: gameHours, lines: 1, context: (id) => ({ crowd: townStanding, selfStanding: standingOf(id) }) })) {
+    playAnimation(r.npcId, r.behaviour);                // judge, laugh, flee, confront...
+    if (r.lines.length) showBark(r.npcId, r.lines[0]);
+  }
+}
+```
 
 ## 1. Pick how your game talks to PULSE
 
@@ -112,6 +136,7 @@ When the player does something:
 
 | Player action | Call |
 |---|---|
+| Does something NPCs might see or hear about | `react(id, action, { now, lines, context })` or `reactAll(witnesses, ...)`, with `witnessed: false` for hearsay |
 | Quick interaction (invite, ask a favour, greet, compliment, tease, apologise, ask advice) | `interact(id, intent, { now, ... })` |
 | Opens a "talk about..." menu | `topics(id, { now })`, then `startConversation(id, { now, threadId })` |
 | Picks a dialogue option | `chooseOption(id, optionId, { now })` until `ended` |
@@ -152,6 +177,11 @@ import { definePack } from './pulse-index.mjs';
 
 export default definePack({
   id: 'space-station',
+  actions: {
+    vented_airlock: { label: 'venting an airlock', tags: ['violence', 'daring'], morality: -70, severity: 80 },
+    fixed_reactor:  { label: 'fixing the reactor', tags: ['hard_work'], morality: 50, severity: 60 },
+  },
+  reactionLinesByTag: { violence: { fearful: { neutral: ['Not the airlock, not the airlock...'] } } },
   activities: {
     zero_g:   { tags: ['active', 'adventure'], risk: 55, social: 40, phrase: 'float around in the zero-g lounge' },
     hydro:    { tags: ['outdoor', 'casual'], risk: 5, social: 45, phrase: 'walk through the hydroponics deck' },

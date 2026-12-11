@@ -1,7 +1,8 @@
 // PULSE state: the serialisable per-NPC record, plus migration of PULSE 1 NPCs and older saves.
 //
 // NPC record (live): { id, name, profile, relationship: { value, trust }, emotions: { v, at }, memory: NpcMemory, contact: { lastAt },
-//   conversation: { active, log, seq }, initiation: { lastAt, lastByThread, day, sentToday, pending, unanswered, nudged }, flags, circumstances }
+//   conversation: { active, log, seq }, initiation: { lastAt, lastByThread, day, sentToday, pending, unanswered, nudged }, flags, circumstances,
+//   attitudes: { tag: -100..100 } (per-NPC opinion overrides for action tags, on top of what personality implies) }
 // serializeNpc() turns it into plain JSON-safe data (memory included); restoreNpc() rebuilds it.
 
 import { generateProfile, migrateProfile } from './pulse-engine.mjs';
@@ -16,7 +17,7 @@ const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)
 const freshInitiation = () => ({ lastAt: null, lastByThread: {}, day: null, sentToday: 0, pending: null, unanswered: 0, nudged: false });
 
 // spec: { id, name?, pulse? (existing profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?,
-//         flags?, circumstances?, maxMemories? }
+//         flags?, circumstances?, attitudes?, maxMemories? }
 export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
   if (!spec || (typeof spec.id !== 'string' && typeof spec.id !== 'number') || spec.id === '') throw new Error('NPC spec needs an `id` (string)');
   const id = String(spec.id);
@@ -35,13 +36,14 @@ export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
     initiation: freshInitiation(),
     flags: { ...(spec.flags ?? {}) },
     circumstances: { ...(spec.circumstances ?? {}) },
+    attitudes: { ...(spec.attitudes ?? {}) },
   };
 }
 
 export function serializeNpc(npc) {
   return clone({
     stateVersion: STATE_VERSION, id: npc.id, name: npc.name, profile: npc.profile, relationship: npc.relationship, emotions: npc.emotions,
-    memory: npc.memory.serialize(), contact: npc.contact, conversation: npc.conversation, initiation: npc.initiation, flags: npc.flags, circumstances: npc.circumstances,
+    memory: npc.memory.serialize(), contact: npc.contact, conversation: npc.conversation, initiation: npc.initiation, flags: npc.flags, circumstances: npc.circumstances, attitudes: npc.attitudes ?? {},
   });
 }
 
@@ -65,5 +67,6 @@ export function restoreNpc(data, { now = 0, content = BASE_CONTENT } = {}) {
   npc.initiation.lastByThread ??= {};
   npc.flags = clone(data.flags) ?? {};
   npc.circumstances = clone(data.circumstances) ?? {};
+  npc.attitudes = clone(data.attitudes) ?? {};
   return npc;
 }

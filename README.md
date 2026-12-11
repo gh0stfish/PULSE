@@ -1,8 +1,22 @@
 # PULSE 2.1: a game-agnostic NPC brain
 
-PULSE gives game NPCs personalities that drive **real decisions**, memories that last, emotions that rise and fade, structured
-conversations, and the ability to contact the player on their own. It is plain JavaScript (ES modules), has **no dependencies**, needs **no AI
-API**, and knows nothing about any particular game.
+PULSE decides **how each individual NPC reacts to what the player does**. Your game says what happened ("the player picked a lock",
+"the player returned a lost wallet"); PULSE answers, per NPC, from that NPC's personality, attitudes, relationship with the player,
+memories, current mood and the social context your game supplies. Two witnesses never have to react the same way: one is outraged,
+one shrugs, one is scared, and one is delighted that somebody is finally more hated than they are.
+
+How much comes back is up to the game, so PULSE fits a game where NPCs just fill the world as well as a life sim:
+
+| Depth | What you ask for | What you get | Good for |
+|---|---|---|---|
+| **Reaction** | `react(id, action, { now, lines: 0 })` | `reaction` (approve, amused, indifferent, disapprove, outraged, fearful, gleeful, grateful, hurt), `stance` -100..100, `intensity`, `behaviour` (praise, laugh, ignore, judge, report, confront, avoid, flee, celebrate, thank) | animations, emotes, crowd AI, your own standing/reputation systems |
+| **Bark** | `lines: 1` | plus one line in that NPC's voice, or silence if they are not the type to comment | background NPCs, a town that feels alive |
+| **Comment** | `lines: 2`-`5` | plus a short multi-line remark | NPCs the player stops to hear |
+| **Conversation** | `startConversation`, `chooseOption`, `interact` | full branching dialogue, invitations, favours, apologies, NPCs messaging the player first | relationship-driven games and life sims |
+
+PULSE also keeps what matters between those moments: memories that fade by importance, emotions that rise and cool, trust that is slow to
+earn and quick to lose. It is plain JavaScript (ES modules), has **no dependencies**, needs **no AI API**, and knows nothing about any
+particular game.
 
 It plugs into **any game**:
 
@@ -34,6 +48,13 @@ import { Pulse } from './pulse-index.mjs';
 const pulse = new Pulse({ seed: 'my-game' });
 pulse.registerNpc({ id: 'ava', name: 'Ava', presetId: 'social_butterfly', relationship: 60 });
 
+// Reactions: describe what the player did; your game keeps its own reputation numbers and passes them as context.
+const pickedLock = { type: 'picked_lock', label: 'picking a lock', tags: ['crime'], morality: -40, severity: 40 };
+const r = pulse.react('ava', pickedLock, { now: 10, lines: 1, context: { crowd: townStanding } });
+// e.g. r.reaction 'disapprove', r.behaviour 'judge', r.lines ["Really? Picking a lock?"]
+const witnesses = pulse.reactAll(['ava', 'joe', 'mo'], pickedLock, { now: 10, lines: 1 });   // every witness, individually
+
+// Conversations and interactions, for games that want them:
 const reply = pulse.interact('ava', 'hangout', { now: 14, activity: 'coffee' });   // now = your clock, in game hours
 // e.g. reply.outcome 'accept', reply.text "Yes! I'd love to grab coffee!", reply.events [{ type: 'plan_agreed', ... }]
 
@@ -49,6 +70,8 @@ import { Pulse, definePack } from './pulse-index.mjs';
 
 const myGame = definePack({
   id: 'my-rpg',
+  actions: { picked_lock: { label: 'picking a lock', tags: ['crime'], morality: -40, severity: 40 } },
+  reactionLinesByTag: { crime: { disapprove: { neutral: ['The guards will hear about this.'] } } },
   activities: { dice: { tags: ['social'], risk: 30, social: 70, phrase: 'play dice at the tavern' } },
   stimuli: { dragon_sighting: { anxious: 26, stressed: 14 } },
   lines: { greet: { warm: { neutral: ['Well met, friend!'] } } },
@@ -87,6 +110,7 @@ need nothing else).
 |---|---|
 | `pulse-engine.mjs`, `pulse-data.mjs`, `pulse-library.mjs` | PULSE 1: profiles (sliders, traits, presets), tone scoring, `respond()`, the reply library. |
 | `pulse-conversations.mjs` | The core, setting-neutral conversation threads. |
+| `pulse-reactions.mjs`, `pulse-reactions-library.mjs` | How each NPC reacts to a game-defined action: appraisal, reaction, behaviour, whether they speak, and their lines. |
 | `pulse-conversations-extra.mjs` | Three threads for initiation (`miss_you`, `npc_apology`, `opportunity`) and extra initiation metadata. |
 | `pulse-content.mjs` | Content packs: merges the core library with a game's own activities, threads, lines, presets, traits and stimuli, per `Pulse` instance. |
 | `pulse-time.mjs` | The clock: day length, time-of-day slots, quiet hours. |
@@ -101,9 +125,20 @@ need nothing else).
 | `pulse-sdk.mjs` / `pulse-index.mjs` | The public interface (`Pulse`) and the package entry point. |
 | `pulse-bridge.mjs`, `bin/pulse-server.mjs` | JSON request/response layer and a ready-made HTTP + stdio server. |
 | `packs/hyperton.mjs` | The original build's setting content (heroes, villains, sparring, patrols), now an optional pack. |
-| `examples/` | `quickstart.mjs`, `maple-street.mjs`, `fantasy-tavern-pack.mjs`, `godot/pulse_client.gd`. |
+| `examples/` | `town-reactions.mjs`, `quickstart.mjs`, `maple-street.mjs`, `fantasy-tavern-pack.mjs`, `godot/pulse_client.gd`. |
 
 ## Core concepts
+
+**Reactions.** An action is whatever your game says it is: an id from your pack or an object with `tags` (crime, violence, kindness,
+rudeness, daring, defiance, romance, hard_work, or your own), a `morality` (how people generally see it) and a `severity`. Each NPC scores
+it from: how much their personality cares about morality; their attitude to each tag (derived from personality and traits, plus
+per-NPC overrides with `setAttitudes`); whether they were the victim or the beneficiary; how they feel about the victim; their
+relationship and history with the player; their mood; and the crowd. With `context.crowd` (how the community sees the player, e.g. your
+town standing) conformists echo the crowd and contrarians push against it. With `context.selfStanding` (how the community sees *this*
+NPC) an outcast can be glad someone is more hated than they are. A small seeded whim keeps it from being mechanical. Then personality
+decides the *form*: a timid NPC that strongly objects disapproves or flees where an assertive one confronts; a chatty NPC comments where a
+reserved one stays silent. Reactions are remembered (witnessed more strongly than hearsay) and shift the relationship, unless you pass
+`apply: false` to preview. Reputation systems such as town standing stay in your game; PULSE only supplies the individual responses.
 
 **Personality is permanent; emotion is temporary; memory is history.** The personality profile (PULSE 1 format) is never modified by
 emotion or memory. Decisions use a short-lived *effective* copy: earned trust blends into the trust slider, bad feelings shorten

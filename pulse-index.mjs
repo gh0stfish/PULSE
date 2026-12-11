@@ -3,6 +3,8 @@ export { Pulse, PULSE_VERSION } from './pulse-sdk.mjs';
 export { definePack, createContent, describeContent, BASE_CONTENT, REMARKS } from './pulse-content.mjs';
 export { makeClock, DEFAULT_SLOTS, DEFAULT_CLOCK } from './pulse-time.mjs';
 export { createBridge, handleRequest, BRIDGE_METHODS } from './pulse-bridge.mjs';
+export { evaluateReaction, resolveAction, attitudeToward, conformity, opinionOf } from './pulse-reactions.mjs';
+export { REACTIONS, REACTION_LINES, TAG_ATTITUDES } from './pulse-reactions-library.mjs';
 
 // Lower-level building blocks, for hosts that want finer control.
 export { NpcMemory, IMPORTANCE, KINDS as MEMORY_KINDS, strengthAt } from './pulse-memory.mjs';
