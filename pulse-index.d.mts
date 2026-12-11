@@ -151,6 +151,7 @@ export function bandLabel(v: number): string;
 export const SLIDER_IDS: SliderId[]; export const SLIDERS: Record<SliderId, { low: string; high: string }>; export const COMM_IDS: CommId[]; export const TONES: Tone[];
 export const INTENTS: Record<string, any>; export const ACTIVITIES: Record<string, { tags: string[]; risk: number; social: number }>;
 export const PRESETS: Array<{ id: string; name: string; sliders: Record<SliderId, number>; traits: string[] }>; export const TRAITS: Record<string, any>; export const TUNING: Record<string, any>;
+export const DEFAULT_CONTEXT: Required<Omit<PulseContext, 'content' | 'proposedSlot'>>; export const GENERAL_OUTCOMES: string[]; export const BANDS: Array<[number, string]>; export const SLOTS: string[];
 
 // ---------- state, bridge, lower-level classes ----------
 export function createNpcState(spec: NpcSpec, opts?: { content?: PulseContent }): any;

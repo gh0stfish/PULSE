@@ -18,4 +18,4 @@ export { InitiationPlanner, slotOfHour } from './pulse-initiation.mjs';
 export { createNpcState, serializeNpc, restoreNpc, STATE_VERSION } from './pulse-state.mjs';
 // PULSE 1 core
 export { generateProfile, migrateProfile, respond, renderOutcome, toneScores, makeRng, weightedPick, fillPlaceholders, validateLibrary, playerOptions, renderPlayerOption, bandLabel } from './pulse-engine.mjs';
-export { SLIDER_IDS, SLIDERS, COMM_IDS, TONES, INTENTS, ACTIVITIES, PRESETS, TRAITS, TUNING } from './pulse-data.mjs';
+export { SLIDER_IDS, SLIDERS, COMM_IDS, TONES, INTENTS, ACTIVITIES, PRESETS, TRAITS, TUNING, DEFAULT_CONTEXT, GENERAL_OUTCOMES, BANDS, SLOTS } from './pulse-data.mjs';
