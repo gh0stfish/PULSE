@@ -40,7 +40,7 @@ function onPlayerAction(actionId, witnesses) {
 
 | Your game is... | Use |
 |---|---|
-| JavaScript or TypeScript (browser, Electron, Phaser, PixiJS, three.js, Node) | `import { Pulse } from './pulse-index.mjs'` directly. Copy the `pulse-*.mjs` files (and `packs/` if you want them) into your project. |
+| JavaScript or TypeScript (browser, Electron, Phaser, PixiJS, three.js, Node) | `import { Pulse } from './pulse-index.mjs'` directly. Copy the `pulse-*.mjs` files, `pulse-index.d.mts` (TypeScript types) and `packs/` if you want them into your project. |
 | Godot | Run `bin/pulse-server.mjs` next to the game and use `examples/godot/pulse_client.gd` as an autoload. |
 | Unity, Unreal, GameMaker, Defold, Love2D, Python, anything else | Run `bin/pulse-server.mjs` and send JSON over local HTTP (`POST /rpc`) or pipe JSON lines through `--stdio`. |
 

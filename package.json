@@ -5,19 +5,47 @@
   "type": "module",
   "main": "./pulse-index.mjs",
   "exports": {
-    ".": "./pulse-index.mjs",
+    ".": {
+      "types": "./pulse-index.d.mts",
+      "default": "./pulse-index.mjs"
+    },
     "./bridge": "./pulse-bridge.mjs",
     "./packs/*": "./packs/*.mjs",
     "./*": "./*"
   },
-  "bin": { "pulse-server": "./bin/pulse-server.mjs" },
-  "files": ["pulse-*.mjs", "!pulse-test*.mjs", "packs/", "bin/", "examples/", "README.md", "API.md", "INTEGRATING.md", "MIGRATION.md"],
+  "bin": {
+    "pulse-server": "./bin/pulse-server.mjs"
+  },
+  "files": [
+    "pulse-*.mjs",
+    "pulse-index.d.mts",
+    "!pulse-test*.mjs",
+    "packs/",
+    "bin/",
+    "examples/",
+    "README.md",
+    "API.md",
+    "INTEGRATING.md",
+    "MIGRATION.md"
+  ],
   "scripts": {
     "test": "node pulse-test-all.mjs",
     "example": "node examples/maple-street.mjs",
     "quickstart": "node examples/quickstart.mjs",
     "server": "node bin/pulse-server.mjs"
   },
-  "keywords": ["npc", "ai", "game", "personality", "dialogue", "memory", "emotion", "gamedev"],
-  "engines": { "node": ">=18" }
+  "keywords": [
+    "npc",
+    "ai",
+    "game",
+    "personality",
+    "dialogue",
+    "memory",
+    "emotion",
+    "gamedev"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "types": "./pulse-index.d.mts"
 }

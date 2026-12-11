@@ -19,7 +19,7 @@ export function makeRng(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 const gauss = (r) => (r() + r() + r() + r() - 2) / 0.577;
-function weightedPick(entries, rng) {
+export function weightedPick(entries, rng) {
   const total = entries.reduce((s, [, w]) => s + Math.max(0, w), 0);
   if (total <= 0) return entries[0][0];
   let x = rng() * total;
@@ -194,7 +194,7 @@ export function respond(npc, intentId, context = {}) {
     const chance = TUNING.busyBase + (p.discipline / 100) * TUNING.busyPerDiscipline;
     if (rngD() < chance) { debug.gates.push('busy:' + av.now); return done('busy'); }
   }
-  if (intent.ignorable) {
+  if (intent.ignorable && !ctx.forceReply) {
     const ch = ((100 - comm.responseFrequency) / 100) * TUNING.noReplyMax * (ctx.relationship >= 70 ? 0.4 : 1);
     if (rngD() < ch) { debug.gates.push('low_response_frequency'); return done('no_reply', { reason: 'low_response_frequency' }); }
   }

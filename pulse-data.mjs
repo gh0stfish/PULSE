@@ -89,6 +89,7 @@ export const DEFAULT_CONTEXT = {
   availability: { now:'free', proposed:'free', suggestedSlot:'tomorrow' },
   scoreBias: 0,       // added to the decision score (supplied by the emotion/memory layers; 0 = no effect)
   toneBias: null,     // { tone: points } added to tone scores before a tone is picked (null = no effect)
+  forceReply: false,  // true skips the "didn't bother replying" gate (e.g. a late reply that must say something)
 };
 
 const S = (a) => ({ sociability:a[0], assertiveness:a[1], empathy:a[2], patience:a[3], confidence:a[4], trust:a[5],

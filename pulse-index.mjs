@@ -9,7 +9,7 @@ export { REACTIONS, REACTION_LINES, TAG_ATTITUDES } from './pulse-reactions-libr
 // Lower-level building blocks, for hosts that want finer control.
 export { NpcMemory, IMPORTANCE, KINDS as MEMORY_KINDS, strengthAt } from './pulse-memory.mjs';
 export { EMOTIONS, EMOTION_DEFS, STIMULI, createEmotionState, emotionValues, stimulate, absence, dominant, moodOf, describe as describeEmotion, expression,
-  behaviourModifiers, toneBias, commShift, baselineOf } from './pulse-emotions.mjs';
+  behaviourModifiers, toneBias, commShift, baselineOf, settle, halfLifeFor, bandOf, stimulusFromMemory } from './pulse-emotions.mjs';
 export { STYLES, STYLE_IDS, evaluateStyle, styleTendencies, toneToStyles, styleToTone, describeCompatibility, consequenceOf } from './pulse-styles.mjs';
 export * as decisions from './pulse-decisions.mjs';
 export * as effects from './pulse-effects.mjs';
@@ -17,5 +17,5 @@ export { ConversationManager, validateThreads, buildThreadLibrary, END_HOOKS, MA
 export { InitiationPlanner, slotOfHour } from './pulse-initiation.mjs';
 export { createNpcState, serializeNpc, restoreNpc, STATE_VERSION } from './pulse-state.mjs';
 // PULSE 1 core
-export { generateProfile, migrateProfile, respond, renderOutcome, toneScores, makeRng, validateLibrary, playerOptions, renderPlayerOption, bandLabel } from './pulse-engine.mjs';
+export { generateProfile, migrateProfile, respond, renderOutcome, toneScores, makeRng, weightedPick, fillPlaceholders, validateLibrary, playerOptions, renderPlayerOption, bandLabel } from './pulse-engine.mjs';
 export { SLIDER_IDS, SLIDERS, COMM_IDS, TONES, INTENTS, ACTIVITIES, PRESETS, TRAITS, TUNING } from './pulse-data.mjs';
