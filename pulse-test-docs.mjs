@@ -70,5 +70,20 @@ section('Docs5. Snippets run');
   const p4 = new Pulse({ time: { hoursPerDay: 20, slots: [{ id: 'morning', from: 4, to: 9 }, { id: 'afternoon', from: 9, to: 14 }, { id: 'evening', from: 14, to: 18 }], fallbackSlot: 'night', quietSlots: ['night'] } });
   check(p4.clockInfo({ now: 25 }).slot === 'morning', 'INTEGRATING clock snippet'); }
 
+section('Docs6. The API.md 3.0 snippets run as written, and say what they return');
+{ const block = (heading) => { const part = docs['API.md'].split(/\n## /).find(x => x.startsWith(heading)); return /```js\n([\s\S]*?)```/.exec(part)?.[1]; };
+  const run = (code, setup) => { const pulse = new Pulse({ seed: 'docs' }); setup?.(pulse);
+    try { new Function('pulse', 'now', code)(pulse, 5); return { pulse, ok: true }; } catch (e) { console.log('   ', e.message); return { pulse, ok: false }; } };
+  const w = block('14.'), b = block('15.');
+  check(w && b, 'API.md sections 14 and 15 each have a code block');
+  const r14 = run(w, (p) => p.registerNpc({ id: 'mara' }));
+  check(r14.ok, 'section 14 snippet runs');
+  check(r14.pulse.checkAction('seek', { target: 'player' }).rule === 'canStartConversations' && r14.pulse.checkLine('Damn, nice car.').match === 'damn', 'section 14: the results its comments give');
+  const r15 = run(b, (p) => { p.registerNpc({ id: 'rose' }); p.registerNpc({ id: 'bisi', people: { rose: { trust: 70 } } }); p.registerNpc({ id: 'mara' }); });
+  check(r15.ok, 'section 15 snippet runs');
+  const bl = r15.pulse.beliefs('bisi', { subject: 'player', relation: 'owns' })[0];
+  check(bl && Math.abs(bl.confidence - (0.9 + 0.1 * 0.28)) < 1e-9, 'section 15: bisi saw it (0.9), then heard it at weight 0.4 x trust 70 = 0.28, as the comment says');
+  check(r15.pulse.beliefs('mara', { lockedOnly: true }).length === 1 && JSON.stringify(r15.pulse.people('bisi').rose) === JSON.stringify({ trust: 70, closeness: 60, tie: 'friend' }), 'section 15: locked fact and people as shown'); }
+
 console.log(`\n${passed} passed, ${failures} failed`);
 if (failures) process.exit(1);

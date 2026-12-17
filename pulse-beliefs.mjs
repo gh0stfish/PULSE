@@ -2,7 +2,8 @@
 //
 //   (subject, relation, object)  e.g. ('player', 'owns', 'car'), ('player', 'is', 'rich'), ('mara', 'alibi', 'library')
 //   + negated (the NPC thinks it is NOT so), confidence 0-1, source (saw, told, heard, inferred, backstory), from (who told them),
-//     locked (a story fact no rumour, decay or learning can move), isLie (a claim the NPC makes while knowing better), tags
+//     locked (a story fact no rumour, decay or learning can move), isLie (a claim the NPC makes while knowing better),
+//     secret (the NPC knows it but will not say it: a line that states it is blocked), tags
 //
 // Each NPC has its own store, so NPCs hold rumours, are wrong, and lie. Evidence moves confidence with fixed rules (spec, Update rules):
 //   source weight w:   saw 0.9 · told by the person 0.6 · heard 0.4 x trust in the teller · worked it out 0.3
@@ -14,7 +15,7 @@
 // belief rules turn a belief into another, worked out at 0.3 x the premise's confidence (owns something expensive -> is rich).
 // No randomness, no clock of its own: the host's `now` is passed in.
 
-export const BELIEF_VERSION = 1;
+export const BELIEF_VERSION = 2;   // 2: compact records (default fields left out); version 1 records still restore
 export const SOURCES = Object.freeze({ saw: 0.9, told: 0.6, heard: 0.4, inferred: 0.3, backstory: 1 });
 export const BELIEF_LIMITS = Object.freeze({ cap: 300, dropBelow: 0.1, minNew: 0.01, implyDepth: 2 });
 
@@ -126,8 +127,10 @@ export class BeliefStore {
     const confidence = spec.confidence == null ? 1 : Number(spec.confidence);
     if (!(confidence >= 0 && confidence <= 1)) throw new Error('belief: confidence must be 0-1');
     let b = this.find(n, { lie });
+    if (b?.locked && !spec.locked) throw new Error(`belief: ${n.subject} ${n.relation} ${n.object ?? ''} is a locked story fact; it cannot be unlocked or overwritten`.replace(/ +$/, ''));
     if (!b) { b = this._make(n, { source: spec.source ?? 'backstory', from: spec.from ?? null, now }); b.isLie = lie; this._list.push(b); }
     Object.assign(b, { confidence, locked: !!spec.locked, source: spec.source ?? b.source, from: spec.from ?? b.from, updatedAt: now, tags: [...new Set([...b.tags, ...n.tags])].sort() });
+    if (spec.secret != null) { if (spec.secret) b.secret = true; else delete b.secret; }
     this._enforceCap(); return b;
   }
   remove(id) { const i = this._list.findIndex(b => b.id === id); if (i < 0) return false; this._list.splice(i, 1); return true; }
@@ -184,16 +187,51 @@ export class BeliefStore {
       pool.sort((a, b) => a.confidence - b.confidence || a.updatedAt - b.updatedAt || (a.id < b.id ? -1 : 1)); this.remove(pool[0].id);
     }
   }
-  serialize() { return JSON.parse(JSON.stringify({ version: BELIEF_VERSION, cap: this.cap, next: this._next, beliefs: this._list })); }
+  // Saved compactly: a field at its default is left out (confidence keeps full precision). restore() fills the defaults back in
+  // and checks every record, so a damaged or hand-edited save fails loudly instead of teaching the NPC nonsense.
+  serialize() { return { version: BELIEF_VERSION, ...(this.cap !== BELIEF_LIMITS.cap ? { cap: this.cap } : {}), next: this._next, beliefs: this._list.map(compactBelief) }; }
   static restore(data) {
+    if (data != null && (typeof data !== 'object' || Array.isArray(data))) throw new Error('beliefs: expected a saved belief store');
     const s = new BeliefStore({ cap: data?.cap ?? BELIEF_LIMITS.cap }); if (!data) return s;
-    s._next = data.next ?? 1; s._list = JSON.parse(JSON.stringify(data.beliefs ?? [])); return s;
+    if (data.version != null && data.version > BELIEF_VERSION) throw new Error(`beliefs: saved with belief format ${data.version}, newer than this PULSE (${BELIEF_VERSION})`);
+    if (data.beliefs != null && !Array.isArray(data.beliefs)) throw new Error('beliefs: beliefs must be a list');
+    s._list = (data.beliefs ?? []).map((r, i) => expandBelief(r, i));
+    const ids = new Set(); for (const b of s._list) { if (ids.has(b.id)) throw new Error(`beliefs: id ${b.id} appears twice`); ids.add(b.id); }
+    const top = Math.max(0, ...s._list.map(b => Number(b.id.slice(1)) || 0));
+    s._next = Math.max(Number.isInteger(data.next) ? data.next : 1, top + 1); return s;
   }
+}
+
+// Defaults a compact record leaves out (see serialize()).
+const BELIEF_DEFAULTS = { object: null, negated: false, from: null, locked: false, isLie: false, tags: [], evidence: 1, episodes: [], rule: null };
+function compactBelief(b) {
+  const o = {};
+  for (const [k, v] of Object.entries(b)) {
+    if (k in BELIEF_DEFAULTS && (Array.isArray(v) ? !v.length : v === BELIEF_DEFAULTS[k])) continue;
+    if (k === 'updatedAt' && v === b.firstAt) continue;
+    if (k === 'exposed' && !v) continue;
+    o[k] = Array.isArray(v) ? [...v] : v;
+  }
+  return o;
+}
+function expandBelief(r, i) {
+  const at = `beliefs[${i}]`;
+  if (!isObj(r) || typeof r.id !== 'string' || !/^b\d+$/.test(r.id)) throw new Error(`${at}: a saved belief needs an id like b12`);
+  let n; try { n = normTriple(r); } catch (e) { throw new Error(`${at}: ${e.message}`); }
+  if (!(typeof r.confidence === 'number' && r.confidence >= 0 && r.confidence <= 1)) throw new Error(`${at}: confidence must be 0-1`);
+  if (r.source != null && SOURCES[r.source] == null) throw new Error(`${at}: unknown source "${r.source}"`);
+  if (r.locked && r.isLie) throw new Error(`${at}: a belief cannot be both locked and a lie`);
+  const b = { id: r.id, subject: n.subject, relation: n.relation, object: n.object, negated: n.negated, confidence: r.confidence, source: r.source ?? 'backstory',
+    from: r.from ?? null, locked: !!r.locked, isLie: !!r.isLie, tags: n.tags, firstAt: r.firstAt ?? 0, updatedAt: r.updatedAt ?? r.firstAt ?? 0,
+    evidence: Number.isInteger(r.evidence) ? r.evidence : 1, episodes: Array.isArray(r.episodes) ? r.episodes.map(String) : [], rule: r.rule ?? null };
+  if (r.secret) b.secret = true;
+  if (r.isLie && r.exposed) { b.exposed = true; if (r.exposedAt != null) b.exposedAt = r.exposedAt; }
+  return b;
 }
 
 // A plain, rounded copy for callers.
 export const viewBelief = (b) => b && ({ id: b.id, subject: b.subject, relation: b.relation, object: b.object, negated: b.negated, confidence: r3(b.confidence),
-  source: b.source, from: b.from, locked: b.locked, isLie: b.isLie, ...(b.isLie ? { exposed: !!b.exposed } : {}), tags: [...b.tags], firstAt: b.firstAt,
+  source: b.source, from: b.from, locked: b.locked, isLie: b.isLie, secret: !!b.secret, ...(b.isLie ? { exposed: !!b.exposed } : {}), tags: [...b.tags], firstAt: b.firstAt,
   updatedAt: b.updatedAt, evidence: b.evidence, episodes: [...b.episodes], rule: b.rule });
 
 // ---------- imply rules ----------

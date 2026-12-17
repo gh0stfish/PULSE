@@ -9,6 +9,7 @@
 
 import { makeRng } from './pulse-engine.mjs';
 import { stimulate } from './pulse-emotions.mjs';
+import { episodeSummary } from './pulse-memory.mjs';
 import { BeliefStore, SOURCES, eventTriples, learn, normTriple, sourceWeight, viewBelief } from './pulse-beliefs.mjs';
 
 export const PERCEPTION = Object.freeze({ range: 40, salienceBoost: 0.8 });
@@ -76,7 +77,7 @@ export function episodeImportance(npc, facts) {
 }
 // Memories keep only the facts that were given (saves stay small; see the save-size note in MIGRATION.md).
 const compactFacts = (f) => Object.fromEntries(Object.entries(f).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)));
-const summaryOf = (facts) => [facts.actor, facts.act, facts.object, facts.target && `-> ${facts.target}`, facts.place && `at ${facts.place}`].filter(Boolean).join(' ');
+const summaryOf = (facts) => episodeSummary({ facts });
 
 export function ensureBeliefState(npc) { npc.beliefs ??= new BeliefStore(); npc.people ??= {}; return npc; }
 
@@ -111,19 +112,35 @@ function takeIn(npc, ev, env) {
   return { memoryId: m.id, beliefs: acc.changes, contradictions: acc.contradictions, surprise: feel.surprise, cornered: feel.cornered, emotions: feel.emotions };
 }
 
-// event: { text?, facts?, witnesses: [id | { id, distance?, sure?, strength? }] }. env: { now, seed, world, eventId, npcs: Map }
+// The same witness listed twice counts once, at its best: nearest distance, strongest view, sure if either is.
+export function mergeWitnesses(list) {
+  const byId = new Map();
+  for (const w of list) {
+    const o = byId.get(w.id);
+    if (!o) { byId.set(w.id, { ...w }); continue; }
+    o.distance = o.distance == null || w.distance == null ? null : Math.min(o.distance, w.distance);
+    o.sure = o.sure || w.sure; o.strength = Math.max(o.strength, w.strength);
+  }
+  return [...byId.values()];
+}
+const hasEpisode = (npc, eventId) => npc.memory.all().some(m => m.kind === 'episode' && m.data?.eventId === eventId);
+
+// event: { id?, text?, facts?, witnesses: [id | { id, distance?, sure?, strength? }] }. env: { now, seed, world, eventId, npcs: Map, ownId? }
 export function observeEvent(event, env) {
   if (!isObj(event)) throw new Error('observe: expected { text?, facts?, witnesses }');
-  for (const k of Object.keys(event)) if (!['text', 'facts', 'witnesses'].includes(k)) throw new Error(`observe: unknown field "${k}" (known: text, facts, witnesses)`);
+  for (const k of Object.keys(event)) if (!['id', 'text', 'facts', 'witnesses'].includes(k)) throw new Error(`observe: unknown field "${k}" (known: id, text, facts, witnesses)`);
+  if (event.witnesses != null && !Array.isArray(event.witnesses)) throw new Error('observe: witnesses must be a list');
   if (event.text != null && typeof event.text !== 'string') throw new Error('observe: text must be a string');
   const facts = normFacts(event.facts);
   if (!facts && !event.text) throw new Error('observe: send facts (and text for flavour), or at least text');
-  const witnesses = (event.witnesses ?? []).map(normWitness).filter(w => w.id !== 'player');
+  const witnesses = mergeWitnesses((event.witnesses ?? []).map(normWitness).filter(w => w.id !== 'player'));
   for (const w of witnesses) if (!env.npcs.has(w.id)) throw new Error(`observe: unknown witness ${w.id}`);
   const triples = facts ? eventTriples(facts, env.world.implies) : [];
   const out = { eventId: env.eventId, at: env.now, understood: !!facts, facts, text: event.text ?? null, witnesses: [] };
   for (const w of witnesses) {
-    const npc = env.npcs.get(w.id), chance = noticeChance(npc, facts, w);
+    const npc = env.npcs.get(w.id);
+    if (event.id != null && hasEpisode(npc, env.eventId)) { out.witnesses.push({ npcId: w.id, duplicate: true }); continue; }   // already took this event in
+    const chance = noticeChance(npc, facts, w);
     const noticed = chance >= 1 || makeRng(`observe|${env.seed}|${env.eventId}|${w.id}`)() < chance;
     if (!noticed) { out.witnesses.push({ npcId: w.id, noticed: false, chance: Math.round(chance * 100) / 100 }); continue; }
     const r = takeIn(npc, { facts, triples, text: event.text, source: 'saw', weight: SOURCES.saw, strength: w.strength, eventId: env.eventId,
@@ -147,7 +164,7 @@ export function informNpc(npc, fact, env) {
   const what = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' ');
   const r = takeIn(npc, { facts: null, triples: [{ ...t, rule: null }], source, from: fact.from, weight, strength: fact.strength ?? 1, eventId: env.eventId,
     importance: Math.round(12 + 30 * Math.max(personSalience(npc, t.subject), personSalience(npc, fact.from) * 0.5)), summary: `${fact.from} said: ${what}`,
-    tags: t.tags, subjectOf: t.subject, fact: { subject: t.subject, relation: t.relation, object: t.object, negated: t.negated } }, env);
+    tags: t.tags, subjectOf: t.subject, fact: { subject: t.subject, relation: t.relation, ...(t.object != null ? { object: t.object } : {}), ...(t.negated ? { negated: true } : {}) } }, env);
   return { eventId: env.eventId, npcId: npc.id, from: fact.from, source, weight: Math.round(weight * 1000) / 1000, ...r };
 }
 

@@ -27,7 +27,7 @@ const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)
 const freshInitiation = () => ({ lastAt: null, lastByThread: {}, day: null, sentToday: 0, pending: null, unanswered: 0, nudged: false });
 
 // spec: { id, name?, pulse? (existing profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?,
-//         flags?, circumstances?, attitudes?, maxMemories?, people? (3.0) }   (3.0 backstory beliefs go through Pulse.registerNpc, which checks the rules)
+//         flags?, circumstances?, attitudes?, maxMemories?, maxEpisodes? (3.0), people? (3.0) }   (3.0 backstory beliefs go through Pulse.registerNpc, which checks the rules)
 export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
   if (!spec || (typeof spec.id !== 'string' && typeof spec.id !== 'number') || spec.id === '') throw new Error('NPC spec needs an `id` (string)');
   const id = String(spec.id);
@@ -36,11 +36,12 @@ export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
     : generateProfile({ seed: spec.seed ?? id, presetId: spec.presetId, personality: spec.personality, traits: spec.traits, communication: spec.communication, content });
   for (const t of profile.traits) if (!content.traits[t]) throw new Error(`NPC ${id}: unknown trait ${t}`);
   const now = num(spec.now, 0);
+  if (spec.maxEpisodes != null && !(Number.isInteger(spec.maxEpisodes) && spec.maxEpisodes > 0)) throw new Error(`NPC ${id}: maxEpisodes must be a whole number above 0`);
   const npc = {
     id, name: spec.name ?? id, profile,
     relationship: { value: clamp(num(spec.relationship, 50)), trust: clamp(num(spec.trust, Math.round(20 + profile.personality.trust * 0.6))) },
     emotions: createEmotionState(profile, now),
-    memory: new NpcMemory({ maxMemories: spec.maxMemories ?? 200 }),
+    memory: new NpcMemory({ maxMemories: spec.maxMemories ?? 200, ...(spec.maxEpisodes != null ? { maxEpisodes: spec.maxEpisodes } : {}) }),
     contact: { lastAt: null },
     conversation: { active: null, log: [], seq: 0 },
     initiation: freshInitiation(),

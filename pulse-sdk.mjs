@@ -54,8 +54,14 @@ export class Pulse {
   // ---------- 0. world card and rules (PULSE 3.0) ----------
   // card: { id?, genre?, setting?, era?, tone?, description?, words?: { slot: [words] }, rules?: {...}, actionDefs?, moves? } (see pulse-world.mjs).
   // Send it once per game. The rules are a hard mask on what NPCs do and say, checked before anything goes out.
+  // A world whose rules some NPC already breaks (canLie: false while an NPC lies about a locked fact) is refused, and nothing changes.
   setWorld(card) {
-    this._world = defineWorld(card ?? {});
+    const w = defineWorld(card ?? {}), bad = lieConflicts(w, this.npcs?.values() ?? []);
+    if (bad.length) throw new Error(`setWorld: ${bad.join('; ')}`);
+    return this._applyWorld(w);
+  }
+  _applyWorld(w) {
+    this._world = w;
     // Every NPC line from a conversation passes the line rules on its way out.
     this.conversations.lineGate = this._world === DEFAULT_WORLD ? null : (text, meta) => gateLine(this._world, text, meta).text;
     // Threads the rules rule out are not offered at all (not run on fallback lines), on top of the host's own exclusions.
@@ -70,8 +76,27 @@ export class Pulse {
   checkAction(action, opts = {}) { return checkAction(this._world, action, opts); }
   // opts: { target?, candidates? }. -> { allowed: [ids], blocked: [{ action, rule, reason }] }
   allowedActions(opts = {}) { return maskActions(this._world, opts.candidates, opts); }
-  // line: a string or { text, tags?, move? }. -> { ok, rule?, reason?, match? }
-  checkLine(line) { return checkLine(this._world, line); }
+  // line: a string or { text, tags?, move?, facts? }; opts: { speaker? } (an NPC id). -> { ok, rule?, reason?, match? }
+  // With a speaker, the facts the line states are checked against what that NPC holds too: its secrets are never said, and a fact
+  // that contradicts its locked story facts is a lie, which needs canLie.
+  checkLine(line, opts = {}) {
+    const c = checkLine(this._world, line);
+    if (!c.ok || opts?.speaker == null) return c;
+    return this._speakerFacts(this._npc(opts.speaker), (typeof line === 'object' && line?.facts) || []);
+  }
+  _speakerFacts(npc, facts) {
+    if (!Array.isArray(facts)) throw new Error('checkLine: facts must be a list of { subject, relation, object?, negated? }');
+    const rel = this._world.relations;
+    for (const f of facts) {
+      const t = normTriple(f), said = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' ');
+      const held = npc.beliefs?.all() ?? [];
+      const secret = held.find(b => b.secret && !b.isLie && b.subject === t.subject && b.relation === t.relation && b.object === t.object && b.negated === t.negated);
+      if (secret) return { ok: false, rule: 'secret', match: secret.id, reason: `${npc.id} keeps "${said}" secret` };
+      const locked = held.find(b => b.locked && clashes(t, b, rel));
+      if (locked && !this._world.rules.canLie) return { ok: false, rule: 'canLie', match: locked.id, reason: `"${said}" contradicts a locked story fact ${npc.id} knows, and the world's rules say canLie: false` };
+    }
+    return { ok: true };
+  }
   _gate(text, blocked, what, meta) { const g = gateLine(this._world, text, meta); if (g.blocked) blocked.push({ what, ...g.blocked }); return g.text; }
 
   // ---------- 1/2. profiles and state ----------
@@ -250,29 +275,50 @@ export class Pulse {
   // ---------- 15. beliefs and observe() (PULSE 3.0) ----------
   // Something happened in the game. event: { text?, facts?: { actor, act, target?, object?, place?, tags?, salience?, importance? },
   //   witnesses: [npcId | { id, distance?, sure?, strength? }] }. opts: { now }. Each witness may notice it, remembers it and updates beliefs.
+  //   event.id (optional, your own id for the event): sending the same event again does not teach anyone twice.
   observe(event, opts) {
-    const env = this._env(opts);
-    const r = observeEvent(event, { now: env.now, seed: this.seed, world: this._world, eventId: 'e' + (this.eventSeq + 1), npcs: this.npcs });
-    this.eventSeq++; return json(r);
+    const env = this._env(opts), id = eventIdOf(event?.id, 'observe');
+    const r = observeEvent(event, { now: env.now, seed: this.seed, world: this._world, eventId: id ?? 'e' + (this.eventSeq + 1), npcs: this.npcs });
+    if (!id) this.eventSeq++; return json(r);
   }
   // Someone tells an NPC something. fact: { from (NPC id or 'player'), subject, relation, object?, negated?, tags?, strength?, source? }
+  //   fact.id (optional): as observe's event id. A teller who is an NPC must be allowed to say it: the 'tell' action, the world's
+  //   forbidFacts, its own secrets and canLie are checked first; refused -> { ok: false, rule, reason } and the listener learns nothing.
   inform(id, fact, opts) {
     const npc = this._npc(id), env = this._env(opts);
-    if (fact?.from && fact.from !== 'player' && !this.npcs.has(fact.from)) throw new Error(`inform: unknown teller ${fact.from}`);
-    const r = informNpc(npc, fact, { now: env.now, world: this._world, eventId: 'e' + (this.eventSeq + 1) }); this.eventSeq++; return json(r);
+    const { id: own, ...rest } = fact && typeof fact === 'object' ? fact : { id: undefined };
+    const eventId = eventIdOf(own, 'inform');
+    if (rest.from && rest.from !== 'player' && !this.npcs.has(rest.from)) throw new Error(`inform: unknown teller ${rest.from}`);
+    if (eventId && hasEpisode(npc, eventId)) return { ok: true, eventId, npcId: id, from: rest.from, duplicate: true };
+    if (rest.from && rest.from !== 'player' && rest.subject != null && rest.relation != null) {
+      const teller = this.npcs.get(rest.from), fact3 = { subject: rest.subject, relation: rest.relation, object: rest.object, negated: rest.negated };
+      let c = checkAction(this._world, 'tell', { target: id });
+      if (c.ok) c = checkLine(this._world, { facts: [fact3] });
+      if (c.ok) c = this._speakerFacts(teller, [fact3]);
+      if (!c.ok) return { ok: false, npcId: id, from: rest.from, rule: c.rule, reason: c.reason };
+    }
+    const r = informNpc(npc, fact == null || typeof fact !== 'object' ? fact : rest, { now: env.now, world: this._world, eventId: eventId ?? 'e' + (this.eventSeq + 1) });
+    if (!eventId) this.eventSeq++; return json({ ok: true, ...r });
   }
   // Put a belief in directly: backstory, a story fact (locked), or a cover story (isLie). spec: { subject, relation, object?, negated?,
-  //   confidence? (0-1, default 1), locked?, isLie?, tags? }
+  //   confidence? (0-1, default 1), locked?, isLie?, secret?, tags? }. A locked fact cannot be unlocked or contradicted here: give a
+  //   contradicting cover story as isLie (canLie decides whether that is allowed).
   believe(id, spec, opts = {}) { const npc = this._npc(id); return json(viewBelief(this._believe(npc, spec, opts.now ?? 0))); }
   _believe(npc, spec, now) {
     ensureBeliefState(npc);
     if (!spec || typeof spec !== 'object') throw new Error('believe: expected { subject, relation, object, ... }');
-    for (const k of Object.keys(spec)) if (!['subject', 'relation', 'object', 'negated', 'confidence', 'locked', 'isLie', 'tags'].includes(k)) throw new Error(`believe: unknown field "${k}"`);
+    for (const k of Object.keys(spec)) if (!['subject', 'relation', 'object', 'negated', 'confidence', 'locked', 'isLie', 'secret', 'tags'].includes(k)) throw new Error(`believe: unknown field "${k}"`);
     if (spec.locked && spec.isLie) throw new Error('believe: a lie cannot be a locked fact (lock the truth, and give the lie separately)');
-    const t = normTriple(spec), rel = this._world.relations;
-    const against = npc.beliefs.all().filter(b => clashes(t, b, rel));
+    if (spec.secret != null && typeof spec.secret !== 'boolean') throw new Error('believe: secret must be true or false');
+    if (spec.secret && spec.isLie) throw new Error('believe: a lie is told, not kept secret (mark the truth secret instead)');
+    const t = normTriple(spec), rel = this._world.relations, what = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' ');
+    const against = npc.beliefs.all().filter(b => clashes(t, b, rel)), lockedAgainst = against.filter(b => b.locked);
+    if (npc.beliefs.find(t, { lie: !!spec.isLie })?.locked && !spec.locked) throw new Error(`believe: "${what}" is a locked story fact for NPC ${npc.id}; it cannot be unlocked or overwritten`);
+    if (spec.isLie && npc.beliefs.find(t)?.locked) throw new Error(`believe: NPC ${npc.id} knows "${what}" is true (a locked fact), so it is not a lie`);
+    if (spec.locked && npc.beliefs.find(t, { lie: true })) throw new Error(`believe: NPC ${npc.id} tells "${what}" as a lie; a locked fact cannot be the same as its lie`);
+    if (!spec.isLie && lockedAgainst.length) throw new Error(`believe: "${what}" contradicts a locked story fact NPC ${npc.id} holds (${lockedAgainst.map(b => b.id).join(', ')}); for a cover story pass isLie: true`);
     if (!this._world.rules.canLie) {
-      if (spec.isLie && against.some(b => b.locked)) throw new Error(`rule:canLie: NPC ${npc.id} may not lie about a locked story fact (the world's rules say canLie: false)`);
+      if (spec.isLie && lockedAgainst.length) throw new Error(`rule:canLie: NPC ${npc.id} may not lie about a locked story fact (the world's rules say canLie: false)`);
       if (spec.locked && against.some(b => b.isLie)) throw new Error(`rule:canLie: NPC ${npc.id} already lies about this, and the world's rules say canLie: false`);
     }
     if (spec.locked) for (const b of against) if (!b.locked && !b.isLie) npc.beliefs.remove(b.id);   // a story fact settles what the NPC thought before
@@ -300,7 +346,12 @@ export class Pulse {
 
   // ---------- 8. save / restore ----------
   exportNpc(id) { return serializeNpc(this._npc(id)); }
-  importNpc(data, { replace = false, now = 0 } = {}) { const npc = restoreNpc(data, { now, content: this.content }); if (this.npcs.has(npc.id) && !replace) throw new Error(`NPC ${npc.id} already registered (pass { replace: true })`); this.npcs.set(npc.id, npc); return this.getNpc(npc.id); }
+  importNpc(data, { replace = false, now = 0 } = {}) {
+    const npc = restoreNpc(data, { now, content: this.content });
+    if (this.npcs.has(npc.id) && !replace) throw new Error(`NPC ${npc.id} already registered (pass { replace: true })`);
+    const bad = lieConflicts(this._world, [npc]); if (bad.length) throw new Error(`importNpc: ${bad.join('; ')}`);   // a save cannot sneak past the rules
+    this.npcs.set(npc.id, npc); return this.getNpc(npc.id);
+  }
   exportState() {
     const s = { pulseVersion: PULSE_VERSION, stateVersion: STATE_VERSION, seed: this.seed, packs: [...this.content.packs], npcs: this.npcIds().map(id => this.exportNpc(id)), pendingEvents: json(this.events) };
     if (this._world !== DEFAULT_WORLD) s.world = json(this._world.card);   // saves made without a world card stay exactly as in 2.1
@@ -313,13 +364,37 @@ export class Pulse {
     if (missing.length) throw new Error(`importState: this save was made with content pack(s) ${missing.join(', ')}; construct Pulse with the same packs`);
     const world = state.world != null ? defineWorld(state.world) : null;   // validate before changing anything
     const restored = state.npcs.map(rec => restoreNpc(rec, { now, content: this.content }));
-    if (world) this.setWorld(world);
+    const ids = new Set(); for (const n of restored) { if (ids.has(n.id)) throw new Error(`importState: NPC ${n.id} appears twice`); ids.add(n.id); }
+    const bad = lieConflicts(world ?? this._world, restored); if (bad.length) throw new Error(`importState: ${bad.join('; ')}`);
+    if (world) this._applyWorld(world);
     this.eventSeq = Number.isInteger(state.eventSeq) ? state.eventSeq : 0;
     this.npcs.clear(); for (const npc of restored) this.npcs.set(npc.id, npc); this.events = json(state.pendingEvents ?? []);
     if (state.seed && state.seed !== this.seed) { this.seed = state.seed; this.conversations.seed = state.seed; this.initiation.seed = state.seed; }
     return this.npcIds();
   }
 }
+// NPCs whose lies the world's rules do not allow: under canLie: false, no lie may contradict the NPC's own locked facts,
+// and under any rules a lie may not be the locked truth itself.
+function lieConflicts(world, npcs) {
+  const out = [];
+  for (const npc of npcs) {
+    const all = npc.beliefs?.all() ?? [], locked = all.filter(b => b.locked);
+    for (const lie of all.filter(b => b.isLie)) {
+      const what = [lie.subject, lie.negated ? 'not' : null, lie.relation, lie.object].filter(Boolean).join(' ');
+      if (locked.some(l => l.subject === lie.subject && l.relation === lie.relation && l.object === lie.object && l.negated === lie.negated)) out.push(`NPC ${npc.id} lies that "${what}", which is its own locked fact`);
+      else if (!world.rules.canLie && locked.some(l => clashes(lie, l, world.relations))) out.push(`rule:canLie: NPC ${npc.id} lies about a locked story fact ("${what}"), and the world's rules say canLie: false`);
+    }
+  }
+  return out;
+}
+// The host's own id for an event: any non-empty string except PULSE's own form (e1, e2...).
+function eventIdOf(id, what) {
+  if (id == null) return null;
+  if (typeof id !== 'string' || !id.trim()) throw new Error(`${what}: id must be a non-empty string`);
+  if (/^e\d+$/.test(id)) throw new Error(`${what}: ids like "${id}" are PULSE's own; use another form (for example "ev-${id.slice(1)}")`);
+  return id;
+}
+const hasEpisode = (npc, eventId) => npc.memory.all().some(m => m.kind === 'episode' && m.data?.eventId === eventId);
 function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
 
 export { generateProfile, migrateProfile, validateLibrary, createNpcState, serializeNpc, restoreNpc, EMOTIONS, buildThreadLibrary };

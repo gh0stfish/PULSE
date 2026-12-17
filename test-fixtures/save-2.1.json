@@ -1,0 +1,348 @@
+{
+ "note": "A save made by PULSE 2.1 (main at 62f874e) for the 3.0 save-compatibility tests. Do not edit by hand.",
+ "state": {
+  "pulseVersion": "2.1.0",
+  "stateVersion": 2,
+  "seed": "fixture-2.1",
+  "packs": [],
+  "npcs": [
+   {
+    "stateVersion": 2,
+    "id": "ava",
+    "name": "Ava",
+    "profile": {
+     "version": 1,
+     "presetId": "social_butterfly",
+     "personality": {
+      "sociability": 80,
+      "assertiveness": 33,
+      "empathy": 70,
+      "patience": 49,
+      "confidence": 60,
+      "trust": 46,
+      "ambition": 31,
+      "impulsiveness": 70,
+      "riskTolerance": 60,
+      "humour": 96,
+      "discipline": 50,
+      "emotionalControl": 39
+     },
+     "traits": [
+      "loyal",
+      "optimistic"
+     ],
+     "communication": {
+      "formality": 37,
+      "messageLength": 66,
+      "emojiUsage": 61,
+      "sarcasm": 43,
+      "responseFrequency": 67,
+      "initiationFrequency": 72,
+      "affectionExpression": 54,
+      "directness": 44
+     }
+    },
+    "relationship": {
+     "value": 51.1,
+     "trust": 48.4
+    },
+    "emotions": {
+     "v": {
+      "happy": 20.822491503493612,
+      "sad": 0,
+      "angry": 0,
+      "anxious": 0,
+      "excited": 0,
+      "embarrassed": 0.04286436740478682,
+      "jealous": 0,
+      "stressed": 0,
+      "lonely": 0,
+      "frustrated": 0.6247229651870785,
+      "calm": 29.503489841579125,
+      "disappointed": 0.8439873395438099
+     },
+     "at": 30
+    },
+    "memory": {
+     "version": 1,
+     "maxMemories": 200,
+     "nextId": 4,
+     "memories": [
+      {
+       "id": "m1",
+       "kind": "negative",
+       "subject": "player",
+       "summary": "Saw the player: stole_wallet (disapprove)",
+       "importance": 51,
+       "valence": -35,
+       "tags": [
+        "action",
+        "stole_wallet",
+        "disapprove",
+        "crime",
+        "witnessed"
+       ],
+       "topic": "stole_wallet",
+       "data": {
+        "action": "stole_wallet",
+        "reaction": "disapprove",
+        "stance": -35
+       },
+       "halfLife": 168,
+       "createdAt": 5,
+       "touchedAt": 5,
+       "strength": 100,
+       "recalls": 0
+      },
+      {
+       "id": "m2",
+       "kind": "positive",
+       "subject": "player",
+       "summary": "greet: warm",
+       "importance": 20,
+       "valence": 20,
+       "tags": [
+        "greet",
+        "warm"
+       ],
+       "topic": null,
+       "data": {
+        "intent": "greet",
+        "outcome": "warm"
+       },
+       "halfLife": 168,
+       "createdAt": 8,
+       "touchedAt": 8,
+       "strength": 100,
+       "recalls": 0
+      },
+      {
+       "id": "m3",
+       "kind": "positive",
+       "subject": "player",
+       "summary": "charming remark (good) in weekend_plans",
+       "importance": 20,
+       "valence": 23.700000000000003,
+       "tags": [
+        "style",
+        "charming",
+        "good",
+        "weekend_plans"
+       ],
+       "topic": null,
+       "data": {
+        "style": "charming",
+        "reaction": "good",
+        "threadId": "weekend_plans"
+       },
+       "halfLife": 168,
+       "createdAt": 10,
+       "touchedAt": 10,
+       "strength": 100,
+       "recalls": 0
+      }
+     ],
+     "facts": {}
+    },
+    "contact": {
+     "lastAt": 10
+    },
+    "conversation": {
+     "active": {
+      "id": "ava#1",
+      "threadId": "weekend_plans",
+      "nodeId": "_make_plans",
+      "initiator": "player",
+      "startedAt": 10,
+      "step": 1,
+      "history": [
+       {
+        "node": "p_open",
+        "option": "a",
+        "style": "charming",
+        "reaction": "good",
+        "outcome": null,
+        "score": 7.9
+       }
+      ],
+      "vars": {
+       "slot": "later_today"
+      },
+      "lastReply": null,
+      "remarked": true
+     },
+     "log": [],
+     "seq": 1
+    },
+    "initiation": {
+     "lastAt": null,
+     "lastByThread": {},
+     "day": null,
+     "sentToday": 0,
+     "pending": null,
+     "unanswered": 0,
+     "nudged": false
+    },
+    "flags": {},
+    "circumstances": {},
+    "attitudes": {}
+   },
+   {
+    "stateVersion": 2,
+    "id": "ben",
+    "name": "Ben",
+    "profile": {
+     "version": 1,
+     "presetId": "social_butterfly",
+     "personality": {
+      "sociability": 30,
+      "assertiveness": 52,
+      "empathy": 72,
+      "patience": 44,
+      "confidence": 75,
+      "trust": 99,
+      "ambition": 45,
+      "impulsiveness": 44,
+      "riskTolerance": 62,
+      "humour": 72,
+      "discipline": 31,
+      "emotionalControl": 44
+     },
+     "traits": [
+      "independent",
+      "protective"
+     ],
+     "communication": {
+      "formality": 36,
+      "messageLength": 70,
+      "emojiUsage": 54,
+      "sarcasm": 32,
+      "responseFrequency": 46,
+      "initiationFrequency": 29,
+      "affectionExpression": 33,
+      "directness": 46
+     }
+    },
+    "relationship": {
+     "value": 43.1,
+     "trust": 79
+    },
+    "emotions": {
+     "v": {
+      "happy": 9.632124769816771,
+      "sad": 0,
+      "angry": 4.332933814223043,
+      "anxious": 2.429512944486652,
+      "excited": 0,
+      "embarrassed": 0,
+      "jealous": 0,
+      "stressed": 6.166316981617664,
+      "lonely": 0,
+      "frustrated": 2.3333278457743947,
+      "calm": 20.58187406525839,
+      "disappointed": 0
+     },
+     "at": 30
+    },
+    "memory": {
+     "version": 1,
+     "maxMemories": 200,
+     "nextId": 4,
+     "memories": [
+      {
+       "id": "m1",
+       "kind": "negative",
+       "subject": "player",
+       "summary": "Saw the player: stole_wallet (outraged)",
+       "importance": 51,
+       "valence": -49,
+       "tags": [
+        "action",
+        "stole_wallet",
+        "outraged",
+        "crime",
+        "witnessed"
+       ],
+       "topic": "stole_wallet",
+       "data": {
+        "action": "stole_wallet",
+        "reaction": "outraged",
+        "stance": -49
+       },
+       "halfLife": 168,
+       "createdAt": 5,
+       "touchedAt": 5,
+       "strength": 100,
+       "recalls": 0
+      },
+      {
+       "id": "m2",
+       "kind": "positive",
+       "subject": "player",
+       "summary": "compliment: neutral",
+       "importance": 20,
+       "valence": 0,
+       "tags": [
+        "compliment",
+        "neutral"
+       ],
+       "topic": null,
+       "data": {
+        "intent": "compliment",
+        "outcome": "neutral"
+       },
+       "halfLife": 168,
+       "createdAt": 9,
+       "touchedAt": 9,
+       "strength": 100,
+       "recalls": 0
+      },
+      {
+       "id": "m3",
+       "kind": "conflict",
+       "subject": "player",
+       "summary": "Conflict",
+       "importance": 50,
+       "valence": -50,
+       "tags": [
+        "conflict"
+       ],
+       "topic": null,
+       "data": {
+        "resolved": false,
+        "severity": "moderate"
+       },
+       "halfLife": 720,
+       "createdAt": 12,
+       "touchedAt": 12,
+       "strength": 100,
+       "recalls": 0
+      }
+     ],
+     "facts": {}
+    },
+    "contact": {
+     "lastAt": 9
+    },
+    "conversation": {
+     "active": null,
+     "log": [],
+     "seq": 0
+    },
+    "initiation": {
+     "lastAt": null,
+     "lastByThread": {},
+     "day": null,
+     "sentToday": 0,
+     "pending": null,
+     "unanswered": 0,
+     "nudged": false
+    },
+    "flags": {},
+    "circumstances": {},
+    "attitudes": {}
+   }
+  ],
+  "pendingEvents": []
+ }
+}

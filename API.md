@@ -346,10 +346,13 @@ pulse.checkAction('seek', { target: 'player' });   // -> { ok: false, action: 's
 pulse.allowedActions({ target: 'player', candidates: ['tell', 'ignore', 'seek'] });   // -> { allowed: ['tell', 'ignore'], blocked: [...] }
 pulse.checkLine('Damn, nice car.');                // -> { ok: false, rule: 'forbidWords', match: 'damn', reason }
 pulse.checkLine({ text: 'Nice car.', move: 'remark', tags: ['tone:playful'], facts: [{ subject: 'player', relation: 'owns', object: 'car' }] });
+pulse.checkLine({ text: 'It was Victor.', facts: [{ subject: 'mara', relation: 'killed_by', object: 'victor' }] }, { speaker: 'mara' });   // + what mara holds
 pulse.getWorld();                                  // -> the normalised card plus allowedActions, allowedActionsTowardPlayer, allowedMoves
 ```
 
 `setWorld(card)` validates the card (unknown fields, rules, actions or moves throw with the list of known ones) and returns `getWorld()`.
+A card whose rules an NPC already breaks is refused and the world stays as it was (today: `canLie: false` while an NPC lies about a
+locked fact). `checkLine(line, { speaker })` also checks the facts the line states against what that NPC holds (*15. Beliefs*).
 Pass the same card as the `world` constructor option to set it up front. Card fields, all optional:
 
 | field | meaning |
@@ -366,7 +369,7 @@ Pass the same card as the `world` constructor option to set it up front. Card fi
 |---|---|---|
 | `canStartConversations` | `true` | `false`: NPCs never approach the player first. `pollInitiations` returns `[]`, `startConversation` with `initiator: 'npc'` and `openInitiation` return `{ ok: false, reason: 'rule:canStartConversations' }`, and actions that walk up to the target (`confront`, `thank`, `seek`, `warn`, `ask_for_money`) are masked when the target is the player. The player walking up and talking is never blocked. |
 | `canRemark` | same as `canStartConversations` | `false`: `react()` returns no lines (NPCs do not speak to the player unprompted). Set it to `true` to let them mutter while staying put. |
-| `canLie` | `false` | whether an NPC may lie about a locked story fact (used by the belief steps) |
+| `canLie` | `false` | whether an NPC may lie about a locked story fact: hold a cover story against it (`believe(..., { isLie })`), say a line that contradicts it (`checkLine(line, { speaker })`), or tell it (`inform` from that NPC). Lies about facts that are not locked are not limited by this rule. |
 | `actions` | all | allow-list of NPC action ids |
 | `forbidActions` | `[]` | NPC action ids that are never allowed |
 | `moves` / `forbidMoves` | all / `[]` | allow-list / deny-list of conversational moves. 2.1 lines have moves too: greetings `greet`, replies `answer`, closings `farewell`, remembered remarks and reaction barks `remark` (`confront` / `thank` when that is what the NPC meant to do), and every line of a conflict thread but its closing `confront`. Forbidding `confront` closes conflict threads. |
@@ -432,14 +435,27 @@ pulse.people('bisi');                                                          /
 3. *Memory*: an `episode` memory, with `data.source` (`saw`, or `told` / `heard` and `data.from`) and the facts.
 4. *Belief*: the event rules turn the facts into triples and the belief rules add what follows (below).
 
-**`inform(id, { from, subject, relation, object?, negated?, tags?, strength?, source? }, { now })`**: someone tells an NPC something,
+`observe()` only perceives, remembers and believes. It does not run reactions, speak or emit events (intentions are build step 3), so it
+cannot carry anything past the rules. A host that calls `react()` for the same act as well gets two memories (a 2.1 one and an episode).
+
+**Event ids.** Give an event your own `id` (any string but PULSE's own form `e12`) and sending it again teaches nobody twice: a witness
+that already holds the episode is reported `{ npcId, duplicate: true }`, and a missed event stays missed. Without an id, every call is new
+evidence (the same thing seen twice). A witness listed twice in one event counts once, at its best (nearest, surest, strongest).
+
+**`inform(id, { from, subject, relation, object?, negated?, tags?, strength?, source?, id? }, { now })`**: someone tells an NPC something,
 `from` an NPC id or `'player'`. The source is `told` when the teller is who the fact is about, otherwise `heard`; pass `source` to say
-otherwise (`saw` for evidence the player shows). Gossip between NPCs (build step 5) will use this.
+otherwise (`saw` for evidence the player shows). Gossip between NPCs (build step 5) will use this. A teller that is an NPC must be
+allowed to say it: the `tell` action, the world's `forbidFacts`, the teller's own secrets, and `canLie` for a fact against its locked
+facts. If not, the result is `{ ok: false, rule, reason }` and the listener learns and remembers nothing. The player is not bound by them.
+`id` works as for `observe` (`{ ok: true, duplicate: true }` the second time).
 
-**`believe(id, { subject, relation, object?, negated?, confidence? (0-1, default 1), locked?, isLie?, tags? })`** puts a belief in directly:
-backstory, a locked story fact, or a cover story (`isLie`). `registerNpc({ ..., beliefs: [...], people: {...} })` does the same at creation.
+**`believe(id, { subject, relation, object?, negated?, confidence? (0-1, default 1), locked?, isLie?, secret?, tags? })`** puts a belief in
+directly: backstory, a locked story fact, a cover story (`isLie`), or something the NPC keeps to itself (`secret`: a line, or a telling,
+by this NPC that states it is blocked with `rule: 'secret'`). `registerNpc({ ..., beliefs: [...], people: {...} })` does the same at
+creation. A locked fact is protected here too: `believe()` throws if asked to unlock or overwrite it, to add an ordinary belief that
+contradicts it (pass `isLie: true` for a cover story), or to call the locked truth itself a lie.
 
-A belief: `{ id, subject, relation, object, negated, confidence (0-1), source, from, locked, isLie, exposed? (lies), tags, firstAt,
+A belief: `{ id, subject, relation, object, negated, confidence (0-1), source, from, locked, isLie, secret, exposed? (lies), tags, firstAt,
 updatedAt, evidence (how many times supported), episodes (memory ids), rule (the imply rule that made it, if any) }`.
 
 | update | rule |
@@ -451,7 +467,7 @@ updatedAt, evidence (how many times supported), episodes (memory ids), rule (the
 | locked | never moved by evidence; evidence against it is discounted (reported as `effect: 'held'`). Locking a fact clears ordinary beliefs that contradict it. |
 | lie | a claim the NPC makes while knowing better; hidden from `beliefs()` unless `includeLies: true`. Contradicting evidence wears it down (`effect: 'weakened'`, then `'exposed'` below 0.1) and corners the NPC: anxious, stressed and embarrassed rise. It is never dropped. Lying about a locked fact needs the world rule `canLie: true` (`rule:canLie` error otherwise). |
 | surprise | a belief knocked down raises excitement and anxiety, by how much confidence it lost (`surprise` in the result) |
-| limits | 300 beliefs per NPC (the least certain ordinary ones go first; locked facts and lies stay); episodes share the 200-memory cap |
+| limits | 300 beliefs per NPC (the least certain ordinary ones go first; locked facts and lies stay). Episodes have their own cap, 200 (`registerNpc({ maxEpisodes })`), pruned apart from the 2.1 memories so a busy world never pushes out the relationship's history |
 
 **Imply rules** are plain data. Event rules (`on: 'event'`) turn facts into triples; belief rules turn a belief into another, worked out at
 0.3 x the premise's confidence. `$field` reads the event (`$actor $act $target $object $place`) or the belief (`$subject $relation $object`);
@@ -468,8 +484,10 @@ updatedAt, evidence (how many times supported), episodes (memory ids), rule (the
 A card adds its own: `implies: [{ id, on?: 'event' | 'belief', when: { act?, tags?, anyTags?, has? } | { relation?, subject?, object?, tags?,
 anyTags?, negated? }, then: { subject, relation, object?, negated? }, source?: 'same' | 'inferred', keepTags? }]`. Chains stop after two steps.
 
-The save holds beliefs and people per NPC, and the event counter; none of these appear in a save until they are used. All six methods are
-bridge methods. Lower-level: `BeliefStore`, `BELIEF_SOURCES`, `BELIEF_LIMITS`, `RELATIONS`, `DEFAULT_IMPLIES`, `eventTriples`, `impliedBy`,
+The save holds beliefs and people per NPC, and the event counter; none of these appear in a save until they are used. Beliefs and episodes
+are saved compactly (fields at their default, and what an episode's facts give again, are left out; confidence keeps full precision), and
+every saved belief is checked on load: a damaged record throws rather than teaching the NPC nonsense. `importNpc` and `importState` also
+refuse a save whose lies the current world's rules (or the save's own card) do not allow. All six methods are bridge methods. Lower-level: `BeliefStore`, `BELIEF_SOURCES`, `BELIEF_LIMITS`, `RELATIONS`, `DEFAULT_IMPLIES`, `eventTriples`, `impliedBy`,
 `learn`, `clashes`, `sourceWeight`, `observeEvent`, `informNpc`, `noticeChance`, `personSalience`, `trustIn`, `PERCEPTION`, `TIES`.
 
 ## Lower-level modules
