@@ -2,7 +2,7 @@
 export { Pulse, PULSE_VERSION } from './pulse-sdk.mjs';
 export { definePack, createContent, describeContent, BASE_CONTENT, REMARKS } from './pulse-content.mjs';
 export { makeClock, DEFAULT_SLOTS, DEFAULT_CLOCK } from './pulse-time.mjs';
-export { defineWorld, DEFAULT_WORLD, NPC_ACTIONS, MOVES, WORLD_VERSION, checkAction, fallbackAction, ACTION_FALLBACKS, maskActions, allowedActions, checkMove, checkLine, gateLine, wordsFor, describeWorld } from './pulse-world.mjs';
+export { defineWorld, DEFAULT_WORLD, NPC_ACTIONS, MOVES, WORLD_VERSION, checkAction, fallbackAction, ACTION_FALLBACKS, maskActions, checkMove, excludedByRules, checkLine, gateLine, wordsFor, describeWorld } from './pulse-world.mjs';
 export { BeliefStore, SOURCES as BELIEF_SOURCES, BELIEF_LIMITS, RELATIONS, DEFAULT_IMPLIES, eventTriples, impliedBy, learn, clashes, sourceWeight } from './pulse-beliefs.mjs';
 export { observeEvent, informNpc, noticeChance, personSalience, trustIn, PERCEPTION, TIES } from './pulse-observe.mjs';
 export { createBridge, handleRequest, BRIDGE_METHODS } from './pulse-bridge.mjs';

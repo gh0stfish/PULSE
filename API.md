@@ -345,6 +345,7 @@ pulse.setWorld({
 pulse.checkAction('seek', { target: 'player' });   // -> { ok: false, action: 'seek', target: 'player', rule: 'canStartConversations', reason }
 pulse.allowedActions({ target: 'player', candidates: ['tell', 'ignore', 'seek'] });   // -> { allowed: ['tell', 'ignore'], blocked: [...] }
 pulse.checkLine('Damn, nice car.');                // -> { ok: false, rule: 'forbidWords', match: 'damn', reason }
+pulse.checkLine({ text: 'Nice car.', move: 'remark', tags: ['tone:playful'], facts: [{ subject: 'player', relation: 'owns', object: 'car' }] });
 pulse.getWorld();                                  // -> the normalised card plus allowedActions, allowedActionsTowardPlayer, allowedMoves
 ```
 
@@ -368,9 +369,10 @@ Pass the same card as the `world` constructor option to set it up front. Card fi
 | `canLie` | `false` | whether an NPC may lie about a locked story fact (used by the belief steps) |
 | `actions` | all | allow-list of NPC action ids |
 | `forbidActions` | `[]` | NPC action ids that are never allowed |
-| `moves` / `forbidMoves` | all / `[]` | allow-list / deny-list of conversational moves |
+| `moves` / `forbidMoves` | all / `[]` | allow-list / deny-list of conversational moves. 2.1 lines have moves too: greetings `greet`, replies `answer`, closings `farewell`, remembered remarks and reaction barks `remark` (`confront` / `thank` when that is what the NPC meant to do), and every line of a conflict thread but its closing `confront`. Forbidding `confront` closes conflict threads. |
 | `forbidWords` | `[]` | words or phrases no NPC line may contain (whole words, any case: `ass` does not match `class`) |
-| `forbidLineTags` | `[]` | grammar tags no line may carry |
+| `forbidLineTags` | `[]` | tags no line may carry. 2.1 lines are tagged `tone:<tone>`, `intent:<intent>` (interact), `reaction:<reaction>` (react), `category:<category>` and `thread:<id>` (conversations); 3.0 grammar lines will carry their own tags. `category:x` and `thread:y` also close those threads. |
+| `forbidFacts` | `[]` | slot facts no line may state: `[{ subject?, relation?, object? }]`, every given field must match (the 3.0 dialogue fills slots from beliefs) |
 | `maxLineLength` | none | longest NPC line, in characters |
 | `fallbackLine` | `'...'` | what an NPC says instead of a line the rules block |
 
@@ -382,16 +384,20 @@ What the rules change in the 2.1 calls:
 * `react()`: a behaviour the rules forbid is replaced by the nearest milder allowed one (`confront` -> `judge` -> `avoid` -> `ignore`,
   never an escalation; `null` if nothing is allowed), and no `npc_reaction` event goes out for it. Lines with forbidden words become the
   fallback line. A follow-up thread is dropped when NPCs may not start conversations.
-* `interact()` and every NPC line in a conversation: lines that break the line rules become the fallback line. The decision, tone and
-  effects do not change. The player's own option texts are not NPC speech and are not checked.
+* `interact()` and every NPC line in a conversation (openers, replies, the NPC's answer to an invitation or favour, remarks, closings):
+  lines that break the line rules become the fallback line, judged on their text, move and tags. The decision, tone and effects do not
+  change. The player's own option texts are not NPC speech and are not checked.
+* Threads whose lines the rules rule out wholesale (a forbidden `confront` move closes conflict threads; `category:` / `thread:` tags)
+  are not offered at all, in conversations or initiation, on top of `excludeThreads` / `excludeCategories`. `setWorld` recomputes this.
+* `inspectInitiation()` carries `rule: 'canStartConversations'` when the rules stop every NPC from reaching out.
 * Results where the rules changed something carry `blocked: [{ what: 'behaviour' | 'lines' | 'line' | 'followUp', value?, replacedBy?, rule, reason, match? }]`,
   so the game (and you, while tuning) can see why. Without rules the field is absent.
 
 The card is stored in `exportState()` as `world` (only when it sets something) and restored by `importState()`; a save without one keeps
 the current world. All five methods are bridge methods.
 
-Lower-level: `defineWorld(card)`, `checkAction(world, action, ctx)`, `maskActions`, `allowedActions`, `fallbackAction`, `checkMove`,
-`checkLine`, `gateLine(world, text)` -> `{ text, blocked }`, `wordsFor(world, slot)`, `describeWorld`, `DEFAULT_WORLD`, `NPC_ACTIONS`, `MOVES`.
+Lower-level: `defineWorld(card)`, `checkAction(world, action, ctx)`, `checkLine(world, { text, move?, tags?, facts? })`, `maskActions`, `fallbackAction`, `checkMove`, `excludedByRules`,
+`gateLine(world, text, { move?, tags?, facts? })` -> `{ text, blocked }`, `wordsFor(world, slot)`, `describeWorld`, `DEFAULT_WORLD`, `NPC_ACTIONS`, `MOVES`.
 
 ## 15. Beliefs and observe() (PULSE 3.0)
 

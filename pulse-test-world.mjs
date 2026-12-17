@@ -1,5 +1,5 @@
 // Run: node pulse-test-world.mjs   -> PULSE 3.0 step 1: world card and rules mask (setWorld, rule checks on actions and lines)
-import { Pulse, PRESETS, createBridge, defineWorld, DEFAULT_WORLD, NPC_ACTIONS, checkAction, fallbackAction, maskActions, allowedActions, checkMove, checkLine,
+import { Pulse, PRESETS, createBridge, defineWorld, DEFAULT_WORLD, NPC_ACTIONS, checkAction, fallbackAction, maskActions, checkMove, checkLine,
   gateLine, wordsFor, describeWorld } from './pulse-index.mjs';
 
 let failures = 0, passed = 0;
@@ -49,7 +49,7 @@ section('W2. checkAction: allow-list, forbid-list, canStartConversations, custom
   check(checkAction(w, 'arrest').rule === 'actions' && checkAction(defineWorld({ actionDefs: { arrest: {} } }), 'arrest').ok, 'custom actions are known, still masked by the allow-list');
   const m = maskActions(w, ['tell', 'seek', 'confront', 'report'], { target: 'player' });
   check(same(m.allowed, ['tell']) && same(m.blocked.map(b => b.rule), ['canStartConversations', 'actions', 'forbidActions']), 'maskActions splits and explains');
-  check(same(allowedActions(w, { target: 'player' }), ['ignore', 'avoid', 'tell']), 'allowedActions toward the player');
+  check(same(maskActions(w, null, { target: 'player' }).allowed, ['ignore', 'avoid', 'tell']), 'every action allowed toward the player');
   check(fallbackAction(DEFAULT_WORLD, 'confront') === 'confront', 'fallback: allowed action stays');
   check(fallbackAction(defineWorld({ rules: { forbidActions: ['confront'] } }), 'confront') === 'judge', 'fallback: confront -> judge');
   check(fallbackAction(defineWorld({ rules: { actions: ['avoid'] } }), 'confront') === 'avoid', 'fallback: never escalates, picks the nearest allowed');
@@ -193,6 +193,42 @@ section('W9. The world card lives in the save and travels over the bridge');
   check(res[3].ok && res[3].result.ok === true, 'bridge: checkLine');
   check(res[4].ok && res[4].result.genre[0] === 'mystery', 'bridge: getWorld');
   check(!res[5].ok && /unknown rule "canFly"/.test(res[5].error), 'bridge: bad card is a clean error'); }
+
+section('W10. Line rules see each line\'s move and tags, everywhere NPC lines are made (audit)');
+{ const mk = (world, seed = 'gate') => { const p = new Pulse({ seed, world }); p.registerNpc({ id: 'b', presetId: 'social_butterfly', relationship: 70 }); return p; };
+  // The NPC's answer to a hang-out request inside a conversation comes from the decision layer, not a thread line. It must be gated too.
+  const plain = mk(undefined), v0 = plain.startConversation('b', { now: 20, threadId: 'plans' }), c0 = plain.chooseOption('b', v0.options[0].id, { now: 20.2 });
+  check(/coffee/i.test(c0.closingText), 'probe: the reply mentions coffee');
+  const gated = mk({ rules: { forbidWords: ['coffee'] } }), v1 = gated.startConversation('b', { now: 20, threadId: 'plans' }), c1 = gated.chooseOption('b', v1.options[0].id, { now: 20.2 });
+  check(c1.closingText === '...' && c1.choice.outcome === c0.choice.outcome && same(c1.events, c0.events), 'decision replies in conversations pass the line rules; the decision itself is unchanged');
+  // Tags: tone, intent, reaction, category, thread.
+  const tone = plain.interact('b', 'greet', { now: 30 }).tone;
+  const t1 = mk({ rules: { forbidLineTags: [`tone:${tone}`] } }).interact('b', 'greet', { now: 30 });
+  check(t1.text === '...' && t1.blocked[0].rule === 'forbidLineTags' && t1.blocked[0].match === `tone:${tone}`, 'interact lines carry their tone tag');
+  check(mk({ rules: { forbidLineTags: ['intent:tease'] } }).interact('b', 'tease', { now: 30 }).text === '...', 'interact lines carry their intent tag');
+  check(mk({ rules: { forbidMoves: ['greet'] } }).interact('b', 'greet', { now: 30 }).blocked?.[0].rule === 'forbidMoves', 'greeting replies are the greet move');
+  const r = mk({ rules: { forbidLineTags: ['reaction:outraged', 'reaction:disapprove', 'reaction:fearful', 'reaction:hurt'] } });
+  const rr = r.react('b', stealing, { now: 1, lines: 2, force: true });
+  check(rr.lines.length > 0 && rr.lines.every(l => l === '...'), 'reaction lines carry their reaction tag');
+  // Conversations: a forbidden move or category closes whole threads instead of running them on fallback lines.
+  const noConflict = new Pulse({ seed: 'gate', world: { rules: { forbidMoves: ['confront'] } } }); noConflict.registerNpc({ id: 'b', relationship: 70 });
+  const freeConflict = new Pulse({ seed: 'gate' }); freeConflict.registerNpc({ id: 'b', relationship: 70 }); freeConflict.recordEvent('b', { type: 'argument' }, { now: 0 }); noConflict.recordEvent('b', { type: 'argument' }, { now: 0 });
+  check(freeConflict.startConversation('b', { now: 1, threadId: 'confront', initiator: 'npc' }).ok === true, 'probe: without the rule an NPC can open the confront thread');
+  check(noConflict.startConversation('b', { now: 1, threadId: 'confront', initiator: 'npc' }).reason === 'unknown_or_excluded_thread', "forbidding the 'confront' move closes conflict threads");
+  check(!('confront' in (noConflict.inspectInitiation('b', { now: 30 }).blocked ?? {})) && noConflict.initiation.excludeCategories.has('conflict'), '...for initiation too');
+  const noAff = new Pulse({ seed: 'gate', world: { rules: { forbidLineTags: ['category:affection', 'thread:plans'] } }, excludeThreads: ['rough_day'] }); noAff.registerNpc({ id: 'b' });
+  const ids = noAff.topics('b', { now: 1 }).map(t => t.threadId);
+  check(!ids.includes('plans') && !ids.includes('rough_day') && !noAff.topics('b', { now: 1 }).some(t => t.category === 'affection'), "category:/thread: tags close threads, on top of the host's own exclusions");
+  const conv = mk({ rules: { forbidLineTags: ['category:plans'] } }); conv.setWorld({ rules: { forbidLineTags: ['tone:playful'] } });
+  check(conv.topics('b', { now: 1 }).some(t => t.threadId === 'plans'), 'setWorld again recomputes the exclusions');
+  // Slot facts.
+  const f = defineWorld({ rules: { forbidFacts: [{ subject: 'mara', relation: 'killed' }, { object: 'secret passage' }] } });
+  check(checkLine(f, { text: 'It was Mara.', facts: [{ subject: 'mara', relation: 'killed', object: 'victor' }] }).rule === 'forbidFacts', 'a line stating a forbidden fact is blocked');
+  check(checkLine(f, { text: 'Hm.', facts: [{ subject: 'bisi', relation: 'found', object: 'secret passage' }] }).rule === 'forbidFacts' && checkLine(f, { text: 'Hm.', facts: [{ subject: 'mara', relation: 'saw', object: 'victor' }] }).ok, 'patterns match on the fields they give');
+  check(throwsMsg(() => defineWorld({ rules: { forbidFacts: [{}] } }), /forbidFacts\[0\]/) && throwsMsg(() => defineWorld({ rules: { forbidFacts: [{ who: 'x' }] } }), /forbidFacts/), 'forbidFacts checked');
+  check(gateLine(f, 'It was Mara.', { facts: [{ subject: 'mara', relation: 'killed', object: 'victor' }] }).text === '...', 'gateLine takes the same metadata');
+  const q = new Pulse({ seed: 'q', world: { rules: { canStartConversations: false } } }); q.registerNpc({ id: 'b' });
+  check(q.inspectInitiation('b', { now: 10 }).rule === 'canStartConversations', 'inspectInitiation says the rules stop initiation'); }
 
 console.log(`\n${passed} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

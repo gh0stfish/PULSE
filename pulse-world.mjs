@@ -41,7 +41,7 @@ export const MOVES = Object.freeze(['greet', 'farewell', 'answer', 'ask', 'clari
 export const WORLD_VERSION = 1;
 const CARD_FIELDS = new Set(['id', 'genre', 'setting', 'era', 'tone', 'description', 'words', 'rules', 'actionDefs', 'moves', 'relations', 'implies']);
 const RULE_FIELDS = new Set(['canStartConversations', 'canRemark', 'canLie', 'actions', 'forbidActions', 'moves', 'forbidMoves',
-  'forbidWords', 'forbidLineTags', 'maxLineLength', 'fallbackLine']);
+  'forbidWords', 'forbidLineTags', 'forbidFacts', 'maxLineLength', 'fallbackLine']);
 const ID = /^[a-z][a-z0-9_]*$/;
 
 const fail = (msg) => { throw new Error(`world card: ${msg}`); };
@@ -122,6 +122,13 @@ export function defineWorld(card = {}) {
   rules.forbidMoves = idList(r.forbidMoves, 'rules.forbidMoves', knownMoves);
   rules.forbidWords = strList(r.forbidWords, 'rules.forbidWords').map(w => w.toLowerCase());
   rules.forbidLineTags = strList(r.forbidLineTags, 'rules.forbidLineTags');
+  // Slot facts no line may state: patterns { subject?, relation?, object? } (every given field must match).
+  if (r.forbidFacts != null && !Array.isArray(r.forbidFacts)) fail('rules.forbidFacts must be a list of { subject?, relation?, object? }');
+  rules.forbidFacts = (r.forbidFacts ?? []).map((f, i) => {
+    if (!isObj(f) || !Object.keys(f).length || Object.keys(f).some(k => !['subject', 'relation', 'object'].includes(k)) || Object.values(f).some(v => typeof v !== 'string' || !v.trim()))
+      fail(`rules.forbidFacts[${i}] must be { subject?, relation?, object? } with at least one non-empty string`);
+    return Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.trim()]));
+  });
   if (r.maxLineLength != null && !(Number.isInteger(r.maxLineLength) && r.maxLineLength > 0)) fail('rules.maxLineLength must be a positive whole number');
   rules.maxLineLength = r.maxLineLength ?? null;
   if (r.fallbackLine != null && typeof r.fallbackLine !== 'string') fail('rules.fallbackLine must be a string');
@@ -172,7 +179,6 @@ export function maskActions(world, candidates, ctx = {}) {
   for (const a of candidates ?? Object.keys(w.actions)) { const c = checkAction(w, a, ctx); if (c.ok) allowed.push(c.action); else blocked.push({ action: c.action, rule: c.rule, reason: c.reason }); }
   return { allowed, blocked };
 }
-export const allowedActions = (world, ctx = {}) => maskActions(world, ctx.candidates, ctx).allowed;
 
 export function checkMove(world, move) {
   const w = defineWorld(world);
@@ -182,12 +188,16 @@ export function checkMove(world, move) {
   return { ok: true, move };
 }
 
-// May this line go out? line: a string, or { text, tags?, move? } (grammar lines carry tags and a move).
+// May this line go out? line: a string, or { text, tags?, move?, facts? } (grammar lines carry tags, a move, and the facts their slots state).
 // -> { ok, rule?, reason?, match? }. Words match whole words and phrases, ignoring case ("ass" does not match "class").
 export function checkLine(world, line) {
   const w = defineWorld(world), L = typeof line === 'string' ? { text: line } : (line ?? {});
   const text = typeof L.text === 'string' ? L.text : '';
   if (L.move != null) { const m = checkMove(w, L.move); if (!m.ok) return m; }
+  for (const f of L.facts ?? []) {
+    const hit = w.rules.forbidFacts.find(p => Object.entries(p).every(([k, v]) => f?.[k] === v));
+    if (hit) return { ok: false, rule: 'forbidFacts', match: hit, reason: `the line states ${[f.subject, f.relation, f.object].filter(Boolean).join(' ')}, which the rules forbid` };
+  }
   for (const [word, re] of w._forbid) if (re.test(text)) return { ok: false, rule: 'forbidWords', match: word, reason: `the line uses the forbidden word "${word}"` };
   const badTag = (L.tags ?? []).find(t => w.rules.forbidLineTags.includes(t));
   if (badTag) return { ok: false, rule: 'forbidLineTags', match: badTag, reason: `the line is tagged "${badTag}", which the rules forbid` };
@@ -197,10 +207,20 @@ export function checkLine(world, line) {
 
 // The last check before a line leaves PULSE: the line itself if allowed, otherwise the world's fallback line.
 // -> { text, blocked: null | { rule, reason, match? } }
-export function gateLine(world, text) {
+// meta: { move?, tags?, facts? } describing the line (what checkLine needs besides the text).
+export function gateLine(world, text, meta = {}) {
   if (typeof text !== 'string') return { text, blocked: null };
-  const w = defineWorld(world), c = checkLine(w, text);
+  const w = defineWorld(world), c = checkLine(w, { ...meta, text });
   return c.ok ? { text, blocked: null } : { text: w.rules.fallbackLine, blocked: { rule: c.rule, reason: c.reason, ...(c.match ? { match: c.match } : {}) } };
+}
+
+// Whole thread categories and threads the rules rule out, so a conversation never runs on fallback lines:
+// a forbidden 'confront' move closes conflict threads; forbidLineTags 'category:x' / 'thread:y' close those.
+export function excludedByRules(world) {
+  const w = defineWorld(world), categories = new Set(), threads = new Set();
+  if (!checkMove(w, 'confront').ok) categories.add('conflict');
+  for (const t of w.rules.forbidLineTags) { if (t.startsWith('category:')) categories.add(t.slice(9)); if (t.startsWith('thread:')) threads.add(t.slice(7)); }
+  return { categories: [...categories], threads: [...threads] };
 }
 
 // The game's words for a slot ('vehicles', 'places', ...), or [] if the card has none.
