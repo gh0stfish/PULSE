@@ -9,6 +9,7 @@
 // for a ready-made HTTP + stdio server, or call `bridge.handle(...)` from your own transport.
 
 export const BRIDGE_METHODS = Object.freeze([
+  'setWorld', 'getWorld', 'checkAction', 'allowedActions', 'checkLine',
   'registerNpc', 'removeNpc', 'hasNpc', 'npcIds', 'getNpc', 'setRelationship', 'setCircumstances', 'setFlags', 'drainEvents',
   'clockInfo', 'describeContent', 'playerOptions', 'playerLine',
   'react', 'reactAll', 'opinionOf', 'setAttitudes', 'attitudes',

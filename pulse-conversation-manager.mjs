@@ -40,6 +40,8 @@ export const END_HOOKS = {
   favour_ask:      { good: [['favour', 'small']] },
 };
 
+const PLAYER_VOICE = Object.freeze({ ts: {} });   // the player's own lines are not NPC speech, so the world's line rules skip them
+
 export class ConversationManager {
   // options: { content?, threads? (override the content's threads), seed, excludeThreads, excludeCategories, endHooks? }
   constructor({ content = BASE_CONTENT, threads = null, shared = null, seed = 'pulse', excludeThreads = [], excludeCategories = [], endHooks = {} } = {}) {
@@ -73,7 +75,8 @@ export class ConversationManager {
     const tones = Object.keys(sayObj).filter(t => sayObj[t]?.length);
     const ws = tones.map(t => [t, Math.pow(Math.max(1, voice.ts[t] ?? 40) / 100, TUNING.toneSharpness)]), tot = ws.reduce((a, [, w]) => a + w, 0);
     let x = rng() * tot, tone = ws[ws.length - 1][0]; for (const [t, w] of ws) { x -= w; if (x <= 0) { tone = t; break; } }
-    const lines = sayObj[tone]; return { tone, text: this._fill(lines[Math.floor(rng() * lines.length)], vars) };
+    const lines = sayObj[tone], text = this._fill(lines[Math.floor(rng() * lines.length)], vars);
+    return { tone, text: this.lineGate && voice !== PLAYER_VOICE ? this.lineGate(text) : text };   // lineGate: the world's line rules (set by the SDK)
   }
   chooseActivity(npc, rng) {   // the activity an NPC proposes: social/risk fit, tag preferences, a little randomness
     const p = npc.profile.personality, tr = npc.profile.traits, ws = Object.entries(this.content.activities).map(([id, a]) => {
@@ -124,7 +127,7 @@ export class ConversationManager {
     if (t.proposeActivity) conv.vars.activity = this.chooseActivity(npc, this._rng(npc, conv, 'activity'));
     npc.conversation.seq = seq; npc.conversation.active = conv; npc.contact.lastAt = env.now;   // any conversation = the player is in touch
     const view = this.render(npc, env);
-    if (initiator === 'player' && t.playerTopic) view.playerLine = this._say({ neutral: t.playerTopic.lines }, { ts: {} }, this._rng(npc, conv, 'opener'), conv.vars).text;
+    if (initiator === 'player' && t.playerTopic) view.playerLine = this._say({ neutral: t.playerTopic.lines }, PLAYER_VOICE, this._rng(npc, conv, 'opener'), conv.vars).text;
     return view;
   }
   // The NPC's opening line for a thread without starting it (used for NPC-initiated message previews).

@@ -32,6 +32,7 @@ const pulse = new Pulse({ seed: 'my-game' });
 | `initiationRate` | `0.03` | Base eagerness of NPCs to initiate (hourly polling). Raise for chattier worlds. |
 | `unansweredLimit` | `2` | Ignored conversations after which an NPC stops reaching out until the player responds. |
 | `nudgeAfterHours` | `18` | Base delay before an NPC nudges about an unanswered message (scaled by patience). |
+| `world` | none (everything allowed) | A PULSE 3.0 world card: genre, setting, word lists and the rules NPCs must follow (see *14. World card and rules*). |
 | `endHooks` | built-in | Extra effects when specific threads end: `{ threadId: { good: [['feel', 'comforted', 40]], bad: [['event', { type: 'argument' }]] } }`. |
 
 The constructor validates every conversation thread and throws with a list of problems if any is broken.
@@ -324,8 +325,70 @@ Requests: `{ id?, method, args: [...] }` or an array of them (batch). Responses:
 never throw. Callable methods: every public SDK method (`BRIDGE_METHODS`), plus `ping` and `methods`.
 
 `bin/pulse-server.mjs` serves a bridge over HTTP (`POST /rpc`, `GET /health`) or stdio (`--stdio`, one JSON message per line). Options:
-`--port 7777 --host 127.0.0.1 --seed s --pack name-or-path (repeatable) --hours-per-day 24 --load save.json`. See INTEGRATING.md for
+`--port 7777 --host 127.0.0.1 --seed s --pack name-or-path (repeatable) --hours-per-day 24 --world world.json --load save.json`. See INTEGRATING.md for
 Godot and Unity snippets.
+
+## 14. World card and rules (PULSE 3.0)
+
+The first piece of PULSE 3.0 (`pulse-world.mjs`). The game tells PULSE, once per game, what kind of game it is and what NPCs may and
+may not do. The rules are a **hard mask**: nothing an NPC does or says leaves PULSE without passing them, and later learning can never
+change that. Without a card (or with an empty one) PULSE behaves exactly as 2.1, output for output.
+
+```js
+pulse.setWorld({
+  id: 'dullsville', genre: 'mystery', setting: 'small town', era: 'modern', tone: 'cosy',
+  description: 'a detective game in a small town',
+  words: { places: ['park', 'diner'], vehicles: ['car', 'bike'], money: 'dollars' },
+  rules: { canStartConversations: false, forbidActions: ['retaliate'], forbidWords: ['damn'] },
+});
+pulse.checkAction('seek', { target: 'player' });   // -> { ok: false, action: 'seek', target: 'player', rule: 'canStartConversations', reason }
+pulse.allowedActions({ target: 'player', candidates: ['tell', 'ignore', 'seek'] });   // -> { allowed: ['tell', 'ignore'], blocked: [...] }
+pulse.checkLine('Damn, nice car.');                // -> { ok: false, rule: 'forbidWords', match: 'damn', reason }
+pulse.getWorld();                                  // -> the normalised card plus allowedActions, allowedActionsTowardPlayer, allowedMoves
+```
+
+`setWorld(card)` validates the card (unknown fields, rules, actions or moves throw with the list of known ones) and returns `getWorld()`.
+Pass the same card as the `world` constructor option to set it up front. Card fields, all optional:
+
+| field | meaning |
+|---|---|
+| `id`, `genre` (string or list), `setting`, `era`, `tone`, `description` | what kind of game this is; later steps pick grammar packs from these |
+| `words` | the game's own word lists, `{ slot: [words] }` (`places`, `jobs`, `vehicles`, `items`, `money`, or any slot name); they fill dialogue slots later |
+| `actionDefs` | the game's own NPC actions, `{ arrest: { startsConversation: false, label: 'arrest the target' } }`, on top of the built-in ones |
+| `moves` | extra conversational move ids, on top of the built-in ones |
+| `rules` | what NPCs may do and say (below) |
+
+| rule | default | effect |
+|---|---|---|
+| `canStartConversations` | `true` | `false`: NPCs never approach the player first. `pollInitiations` returns `[]`, `startConversation` with `initiator: 'npc'` and `openInitiation` return `{ ok: false, reason: 'rule:canStartConversations' }`, and actions that walk up to the target (`confront`, `thank`, `seek`, `warn`, `ask_for_money`) are masked when the target is the player. The player walking up and talking is never blocked. |
+| `canRemark` | same as `canStartConversations` | `false`: `react()` returns no lines (NPCs do not speak to the player unprompted). Set it to `true` to let them mutter while staying put. |
+| `canLie` | `false` | whether an NPC may lie about a locked story fact (used by the belief steps) |
+| `actions` | all | allow-list of NPC action ids |
+| `forbidActions` | `[]` | NPC action ids that are never allowed |
+| `moves` / `forbidMoves` | all / `[]` | allow-list / deny-list of conversational moves |
+| `forbidWords` | `[]` | words or phrases no NPC line may contain (whole words, any case: `ass` does not match `class`) |
+| `forbidLineTags` | `[]` | grammar tags no line may carry |
+| `maxLineLength` | none | longest NPC line, in characters |
+| `fallbackLine` | `'...'` | what an NPC says instead of a line the rules block |
+
+Built-in NPC actions (`NPC_ACTIONS`): 2.1's behaviours `praise, laugh, ignore, judge, report, confront, avoid, flee, celebrate, thank`,
+plus `tell, seek, warn, retaliate, ask_for_money`.
+
+What the rules change in the 2.1 calls:
+
+* `react()`: a behaviour the rules forbid is replaced by the nearest milder allowed one (`confront` -> `judge` -> `avoid` -> `ignore`,
+  never an escalation; `null` if nothing is allowed), and no `npc_reaction` event goes out for it. Lines with forbidden words become the
+  fallback line. A follow-up thread is dropped when NPCs may not start conversations.
+* `interact()` and every NPC line in a conversation: lines that break the line rules become the fallback line. The decision, tone and
+  effects do not change. The player's own option texts are not NPC speech and are not checked.
+* Results where the rules changed something carry `blocked: [{ what: 'behaviour' | 'lines' | 'line' | 'followUp', value?, replacedBy?, rule, reason, match? }]`,
+  so the game (and you, while tuning) can see why. Without rules the field is absent.
+
+The card is stored in `exportState()` as `world` (only when it sets something) and restored by `importState()`; a save without one keeps
+the current world. All five methods are bridge methods.
+
+Lower-level: `defineWorld(card)`, `checkAction(world, action, ctx)`, `maskActions`, `allowedActions`, `fallbackAction`, `checkMove`,
+`checkLine`, `gateLine(world, text)` -> `{ text, blocked }`, `wordsFor(world, slot)`, `describeWorld`, `DEFAULT_WORLD`, `NPC_ACTIONS`, `MOVES`.
 
 ## Lower-level modules
 

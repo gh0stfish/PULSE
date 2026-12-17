@@ -23,6 +23,7 @@ import { createContent, resolveStimulus, describeContent } from './pulse-content
 import { makeClock } from './pulse-time.mjs';
 import { evaluateReaction, opinionOf, attitudeToward, conformity } from './pulse-reactions.mjs';
 import { applyReaction } from './pulse-effects.mjs';
+import { defineWorld, DEFAULT_WORLD, checkAction, fallbackAction, maskActions, checkLine, gateLine, describeWorld } from './pulse-world.mjs';
 
 export const PULSE_VERSION = '2.1.0';
 const SOCIAL_INTENTS = ['greet', 'check_in', 'compliment', 'tease', 'ask_advice'];
@@ -31,7 +32,7 @@ const json = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o))
 
 export class Pulse {
   // options: { seed, packs?, content?, time?: { hoursPerDay, slots, fallbackSlot, quietSlots }, threads?, excludeThreads?, excludeCategories?,
-  //            globalMaxPerDay?, initiationRate?, unansweredLimit?, nudgeAfterHours?, endHooks? }
+  //            globalMaxPerDay?, initiationRate?, unansweredLimit?, nudgeAfterHours?, endHooks?, world? }
   constructor(options = {}) {
     this.seed = options.seed ?? 'pulse';
     this.content = options.content ?? createContent(options.packs ?? []);
@@ -43,7 +44,26 @@ export class Pulse {
       unansweredLimit: options.unansweredLimit, nudgeAfterHours: options.nudgeAfterHours, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories });
     const errs = validateThreads(this.content.threads, this.content.sharedNodes, this.content).errors;
     if (errs.length) throw new Error('PULSE content has broken threads:\n  ' + errs.slice(0, 10).join('\n  '));
+    this.setWorld(options.world ?? DEFAULT_WORLD);
   }
+
+  // ---------- 0. world card and rules (PULSE 3.0) ----------
+  // card: { id?, genre?, setting?, era?, tone?, description?, words?: { slot: [words] }, rules?: {...}, actionDefs?, moves? } (see pulse-world.mjs).
+  // Send it once per game. The rules are a hard mask on what NPCs do and say, checked before anything goes out.
+  setWorld(card) {
+    this._world = defineWorld(card ?? {});
+    // Every NPC line from a conversation passes the line rules on its way out.
+    this.conversations.lineGate = this._world === DEFAULT_WORLD ? null : (text) => gateLine(this._world, text).text;
+    return this.getWorld();
+  }
+  getWorld() { return describeWorld(this._world); }
+  // action: an NPC action id ('tell', 'seek', ...) or { type, target? }; opts: { target? } ('player' or an NPC id). -> { ok, action, target, rule?, reason? }
+  checkAction(action, opts = {}) { return checkAction(this._world, action, opts); }
+  // opts: { target?, candidates? }. -> { allowed: [ids], blocked: [{ action, rule, reason }] }
+  allowedActions(opts = {}) { return maskActions(this._world, opts.candidates, opts); }
+  // line: a string or { text, tags?, move? }. -> { ok, rule?, reason?, match? }
+  checkLine(line) { return checkLine(this._world, line); }
+  _gate(text, blocked, what) { const g = gateLine(this._world, text); if (g.blocked) blocked.push({ what, ...g.blocked }); return g.text; }
 
   // ---------- 1/2. profiles and state ----------
   // spec: { id, name?, pulse? (existing PULSE profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?, flags?, circumstances? }
@@ -87,12 +107,18 @@ export class Pulse {
     const ctx = typeof opts.context === 'function' ? opts.context(id) : (opts.context?.[id] && typeof opts.context[id] === 'object' && !('crowd' in opts.context) ? opts.context[id] : opts.context);
     const r = evaluateReaction(npc, action, { ...opts, now: env.now, context: ctx ?? {} }, { content: this.content, seed: this.seed });
     if (r.followUp && !this.conversations.eligibility(npc, r.followUp, env, 'npc').ok) r.followUp = null;
+    // The rules mask: a behaviour the world forbids is not carried out, and unprompted remarks need canRemark.
+    const blocked = [], act = checkAction(this._world, r.behaviour, { target: 'player' });
+    if (!act.ok) { const instead = fallbackAction(this._world, r.behaviour, { target: 'player' }); blocked.push({ what: 'behaviour', value: r.behaviour, replacedBy: instead, rule: act.rule, reason: act.reason }); r.behaviour = instead; }
+    if (r.lines.length && !this._world.rules.canRemark) { blocked.push({ what: 'lines', rule: 'canRemark', reason: 'NPCs may not speak to the player unprompted' }); r.lines = []; r.speaks = false; r.tone = null; }
+    r.lines = r.lines.map(l => this._gate(l, blocked, 'line'));
+    if (r.followUp && !this._world.rules.canStartConversations) { blocked.push({ what: 'followUp', value: r.followUp, rule: 'canStartConversations', reason: 'NPCs may not start conversations with the player' }); r.followUp = null; }
     let effects = null;
     if (opts.apply !== false) {
       effects = applyReaction(npc, r, env.now);
       if (['confront', 'report', 'flee', 'thank'].includes(r.behaviour)) this._emit([{ type: 'npc_reaction', npcId: id, at: env.now, action: r.action, reaction: r.reaction, behaviour: r.behaviour, intensity: r.intensity, followUp: r.followUp }]);
     }
-    return json({ ...r, effects: effects && { relationship: effects.relationshipDelta, trust: effects.trustDelta, emotions: effects.emotionChanges }, applied: !!effects });
+    return json({ ...r, effects: effects && { relationship: effects.relationshipDelta, trust: effects.trustDelta, emotions: effects.emotionChanges }, applied: !!effects, ...(blocked.length ? { blocked } : {}) });
   }
   // Several NPCs react to the same act (witnesses, a crowd, a whole town). ids: array of NPC ids, or 'all'.
   // `context` may be a function (npcId) => context, or a map { npcId: context }, so each NPC can have its own standing.
@@ -130,7 +156,8 @@ export class Pulse {
     if (result.forgiveness?.choice === 'forgive') events.push({ type: 'apology_accepted', npcId: id, at: env.now });
     if (effects.reconciled) events.push({ type: 'conflict_resolved', npcId: id, at: env.now });
     this._emit(events);
-    return json({ npcId: id, intent, outcome: result.outcome, tone: result.tone ?? null, text: result.text ?? null, altActivity: result.altActivity ?? null,
+    const blocked = []; if (result.text != null) result.text = this._gate(result.text, blocked, 'line');
+    return json({ npcId: id, intent, outcome: result.outcome, tone: result.tone ?? null, text: result.text ?? null, altActivity: result.altActivity ?? null, ...(blocked.length ? { blocked } : {}),
       explanation: { score: result.debug?.score ?? null, gates: result.debug?.gates ?? [], bias: result.bias ?? null, forgiveness: result.forgiveness ?? null },
       effects: { relationship: Math.round(effects.relationshipDelta * 10) / 10, trust: effects.trustDelta, emotions: effects.emotionChanges },
       relationship: { ...npc.relationship }, emotion: describe(npc.emotions, npc.profile, env.now), events, closedConversation: closed?.ok ? closed.threadId : null });
@@ -147,7 +174,9 @@ export class Pulse {
   topics(id, opts) { return this.conversations.topics(this._npc(id), this._env(opts)); }
   // opts: { now, threadId?, initiator? ('player' | 'npc'), availabilityState?, slot? }. Without threadId PULSE picks a fitting thread.
   startConversation(id, opts) {
-    const npc = this._npc(id), env = this._env(opts); this.initiation.markAnswered(npc);
+    const npc = this._npc(id), env = this._env(opts);
+    if ((opts.initiator ?? 'player') === 'npc' && !this._world.rules.canStartConversations) return { ok: false, reason: 'rule:canStartConversations' };
+    this.initiation.markAnswered(npc);
     let threadId = opts.threadId;
     if (!threadId) { const ok = this.conversations.topics(npc, env).filter(t => t.ok); if (!ok.length) return { ok: false, reason: 'no_suitable_topic' }; threadId = ok[hash(`${this.seed}|${id}|${env.now}`) % ok.length].threadId; }
     return json(this.conversations.start(npc, threadId, env, { initiator: opts.initiator ?? 'player', fromInitiation: !!opts.fromInitiation }));
@@ -182,7 +211,9 @@ export class Pulse {
   // ---------- 7. initiation ----------
   // opts: { now, slot?, hourOfDay?, availability?, elapsedHours?, recentMessages? }. Returns [{ npcId, threadId, kind, slot, preview: {text,tone}, reasons, ... }]
   pollInitiations(opts) {
-    const env = this._env(opts), npcs = [...this.npcs.values()], list = this.initiation.poll(npcs, env);
+    const env = this._env(opts);
+    if (!this._world.rules.canStartConversations) return [];   // the world's rules say NPCs never reach out first
+    const npcs = [...this.npcs.values()], list = this.initiation.poll(npcs, env);
     for (const i of list) { const npc = this.npcs.get(i.npcId); i.preview = this.conversations.preview(npc, i.threadId, env); this._emit([{ type: 'npc_initiated', npcId: i.npcId, at: env.now, threadId: i.threadId, kind: i.kind }]); }
     return json(list);
   }
@@ -207,12 +238,18 @@ export class Pulse {
   // ---------- 8. save / restore ----------
   exportNpc(id) { return serializeNpc(this._npc(id)); }
   importNpc(data, { replace = false, now = 0 } = {}) { const npc = restoreNpc(data, { now, content: this.content }); if (this.npcs.has(npc.id) && !replace) throw new Error(`NPC ${npc.id} already registered (pass { replace: true })`); this.npcs.set(npc.id, npc); return this.getNpc(npc.id); }
-  exportState() { return { pulseVersion: PULSE_VERSION, stateVersion: STATE_VERSION, seed: this.seed, packs: [...this.content.packs], npcs: this.npcIds().map(id => this.exportNpc(id)), pendingEvents: json(this.events) }; }
+  exportState() {
+    const s = { pulseVersion: PULSE_VERSION, stateVersion: STATE_VERSION, seed: this.seed, packs: [...this.content.packs], npcs: this.npcIds().map(id => this.exportNpc(id)), pendingEvents: json(this.events) };
+    if (this._world !== DEFAULT_WORLD) s.world = json(this._world.card);   // saves made without a world card stay exactly as in 2.1
+    return s;
+  }
   importState(state, { now = 0 } = {}) {
     if (!state || !Array.isArray(state.npcs)) throw new Error('importState: not a PULSE state object');
     const missing = (state.packs ?? []).filter(p => !this.content.packs.includes(p));
     if (missing.length) throw new Error(`importState: this save was made with content pack(s) ${missing.join(', ')}; construct Pulse with the same packs`);
+    const world = state.world != null ? defineWorld(state.world) : null;   // validate before changing anything
     const restored = state.npcs.map(rec => restoreNpc(rec, { now, content: this.content }));
+    if (world) this.setWorld(world);
     this.npcs.clear(); for (const npc of restored) this.npcs.set(npc.id, npc); this.events = json(state.pendingEvents ?? []);
     if (state.seed && state.seed !== this.seed) { this.seed = state.seed; this.conversations.seed = state.seed; this.initiation.seed = state.seed; }
     return this.npcIds();
