@@ -8,6 +8,10 @@ new calls behaves exactly as before, output for output**, and old saves load unc
 | Step | Added | Changes for existing code |
 |---|---|---|
 | 1. World card and rules mask | `pulse-world.mjs`; `world` constructor option; `setWorld`, `getWorld`, `checkAction`, `allowedActions`, `checkLine` (also bridge methods); `--world` server option | None unless you set a world card with rules. With rules, `react()` may replace a forbidden `behaviour` with a milder one (or `null`) and drop its `npc_reaction` event; NPC lines that break line rules become the fallback line; `pollInitiations` returns `[]` and NPC-initiated conversations are refused when `canStartConversations` is `false`; results that were changed carry a `blocked` list. `exportState()` gains a `world` field only when the card sets something. |
+| 2. Beliefs and `observe()` | `pulse-beliefs.mjs`, `pulse-observe.mjs`; `observe`, `inform`, `believe`, `beliefs`, `setPerson`, `people` (also bridge methods); `beliefs` and `people` in `registerNpc`; world card `relations` and `implies`; memory kind `episode` | None unless you call them. The new `episode` memories do not count toward an NPC's feelings about the player. NPC records gain `beliefs` / `people`, and `exportState()` gains `eventSeq`, only once used; `getNpc()` then shows `beliefCount`. Contradictions shift emotions (surprise, or cornered for an NPC's own lie). |
+
+**Save size (to be fixed in step 9).** Episodes use 2.1's memory record (about 0.4 KB each), so an NPC at the 200-memory cap saves at
+about 76 KB, against the spec's 8 KB target. The compact v3 save (`saveState()` / `loadState()`, build step 9) is where that is met.
 
 
 **Nothing needs to be converted by hand.** PULSE 1 profiles, NPC records and PULSE 2.0 saves keep working.

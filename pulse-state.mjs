@@ -9,6 +9,16 @@ import { generateProfile, migrateProfile } from './pulse-engine.mjs';
 import { NpcMemory } from './pulse-memory.mjs';
 import { createEmotionState, EMOTIONS } from './pulse-emotions.mjs';
 import { BASE_CONTENT } from './pulse-content.mjs';
+import { BeliefStore } from './pulse-beliefs.mjs';
+
+// People this NPC knows (3.0): { otherId: { trust 0-100, closeness 0-100, tie } }. Validated here so saves and specs share one rule.
+export function normPerson(p, where = 'person') {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`${where} must be { trust?, closeness?, tie? }`);
+  for (const k of Object.keys(p)) if (!['trust', 'closeness', 'tie'].includes(k)) throw new Error(`${where}: unknown field "${k}" (known: trust, closeness, tie)`);
+  for (const k of ['trust', 'closeness']) if (p[k] != null && !(typeof p[k] === 'number' && p[k] >= 0 && p[k] <= 100)) throw new Error(`${where}.${k} must be 0-100`);
+  if (p.tie != null && typeof p.tie !== 'string') throw new Error(`${where}.tie must be a string (family, partner, friend, rival, enemy, coworker, neighbour, acquaintance...)`);
+  const out = {}; for (const k of ['trust', 'closeness', 'tie']) if (p[k] != null) out[k] = p[k]; return out;
+}
 
 export const STATE_VERSION = 2;
 const clamp = (n, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, n));
@@ -17,7 +27,7 @@ const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)
 const freshInitiation = () => ({ lastAt: null, lastByThread: {}, day: null, sentToday: 0, pending: null, unanswered: 0, nudged: false });
 
 // spec: { id, name?, pulse? (existing profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?,
-//         flags?, circumstances?, attitudes?, maxMemories? }
+//         flags?, circumstances?, attitudes?, maxMemories?, people? (3.0) }   (3.0 backstory beliefs go through Pulse.registerNpc, which checks the rules)
 export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
   if (!spec || (typeof spec.id !== 'string' && typeof spec.id !== 'number') || spec.id === '') throw new Error('NPC spec needs an `id` (string)');
   const id = String(spec.id);
@@ -26,7 +36,7 @@ export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
     : generateProfile({ seed: spec.seed ?? id, presetId: spec.presetId, personality: spec.personality, traits: spec.traits, communication: spec.communication, content });
   for (const t of profile.traits) if (!content.traits[t]) throw new Error(`NPC ${id}: unknown trait ${t}`);
   const now = num(spec.now, 0);
-  return {
+  const npc = {
     id, name: spec.name ?? id, profile,
     relationship: { value: clamp(num(spec.relationship, 50)), trust: clamp(num(spec.trust, Math.round(20 + profile.personality.trust * 0.6))) },
     emotions: createEmotionState(profile, now),
@@ -38,12 +48,20 @@ export function createNpcState(spec, { content = BASE_CONTENT } = {}) {
     circumstances: { ...(spec.circumstances ?? {}) },
     attitudes: { ...(spec.attitudes ?? {}) },
   };
+  if (spec.people != null) {
+    if (typeof spec.people !== 'object' || Array.isArray(spec.people)) throw new Error(`NPC ${id}: people must be { otherId: { trust?, closeness?, tie? } }`);
+    npc.people = Object.fromEntries(Object.entries(spec.people).map(([o, p]) => [o, normPerson(p, `NPC ${id}: people.${o}`)]));
+  }
+  return npc;
 }
 
 export function serializeNpc(npc) {
   return clone({
     stateVersion: STATE_VERSION, id: npc.id, name: npc.name, profile: npc.profile, relationship: npc.relationship, emotions: npc.emotions,
     memory: npc.memory.serialize(), contact: npc.contact, conversation: npc.conversation, initiation: npc.initiation, flags: npc.flags, circumstances: npc.circumstances, attitudes: npc.attitudes ?? {},
+    // 3.0 parts appear only once used, so a 2.1 save stays byte for byte the same.
+    ...(npc.beliefs?.size || npc.beliefs?._next > 1 ? { beliefs: npc.beliefs.serialize() } : {}),
+    ...(npc.people && Object.keys(npc.people).length ? { people: npc.people } : {}),
   });
 }
 
@@ -68,5 +86,7 @@ export function restoreNpc(data, { now = 0, content = BASE_CONTENT } = {}) {
   npc.flags = clone(data.flags) ?? {};
   npc.circumstances = clone(data.circumstances) ?? {};
   npc.attitudes = clone(data.attitudes) ?? {};
+  if (data.beliefs) npc.beliefs = BeliefStore.restore(data.beliefs);
+  if (data.people) npc.people = Object.fromEntries(Object.entries(data.people).map(([o, p]) => [o, normPerson(p, `NPC ${npc.id}: people.${o}`)]));
   return npc;
 }

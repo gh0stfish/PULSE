@@ -23,6 +23,9 @@ import { createContent, resolveStimulus, describeContent } from './pulse-content
 import { makeClock } from './pulse-time.mjs';
 import { evaluateReaction, opinionOf, attitudeToward, conformity } from './pulse-reactions.mjs';
 import { applyReaction } from './pulse-effects.mjs';
+import { observeEvent, informNpc, ensureBeliefState, viewBelief } from './pulse-observe.mjs';
+import { normTriple, clashes } from './pulse-beliefs.mjs';
+import { normPerson } from './pulse-state.mjs';
 import { defineWorld, DEFAULT_WORLD, checkAction, fallbackAction, maskActions, checkLine, gateLine, describeWorld } from './pulse-world.mjs';
 
 export const PULSE_VERSION = '2.1.0';
@@ -38,7 +41,7 @@ export class Pulse {
     this.content = options.content ?? createContent(options.packs ?? []);
     if (options.threads) this.content = { ...this.content, threads: options.threads };
     this.clock = makeClock(options.time ?? {});
-    this.npcs = new Map(); this.events = [];
+    this.npcs = new Map(); this.events = []; this.eventSeq = 0;
     this.conversations = new ConversationManager({ content: this.content, seed: this.seed, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories, endHooks: options.endHooks });
     this.initiation = new InitiationPlanner({ content: this.content, clock: this.clock, seed: this.seed, globalMaxPerDay: options.globalMaxPerDay, rate: options.initiationRate,
       unansweredLimit: options.unansweredLimit, nudgeAfterHours: options.nudgeAfterHours, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories });
@@ -69,14 +72,19 @@ export class Pulse {
   // spec: { id, name?, pulse? (existing PULSE profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?, flags?, circumstances? }
   registerNpc(spec) {
     if (this.npcs.has(String(spec?.id))) throw new Error(`NPC ${spec.id} is already registered`);
-    const npc = createNpcState(spec, { content: this.content }); this.npcs.set(npc.id, npc); return this.getNpc(npc.id);
+    const npc = createNpcState(spec, { content: this.content });
+    if (spec.beliefs != null) {   // backstory beliefs, checked against the rules before the NPC exists
+      if (!Array.isArray(spec.beliefs)) throw new Error(`NPC ${npc.id}: beliefs must be a list of { subject, relation, object, ... }`);
+      for (const b of spec.beliefs) this._believe(npc, b, spec.now ?? 0);
+    }
+    this.npcs.set(npc.id, npc); return this.getNpc(npc.id);
   }
   removeNpc(id) { this._npc(id); this.npcs.delete(id); return true; }
   hasNpc(id) { return this.npcs.has(id); }
   npcIds() { return [...this.npcs.keys()]; }
   _npc(id) { const n = this.npcs.get(id); if (!n) throw new Error(`Unknown NPC ${id}`); return n; }
   // Read-only snapshot (a copy): profile, relationship, flags... Memories are available through recall().
-  getNpc(id) { const n = this._npc(id); const { memory, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length }; }
+  getNpc(id) { const n = this._npc(id); const { memory, beliefs, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length, ...(beliefs ? { beliefCount: n.beliefs.size } : {}) }; }
   // Host-owned values: set the relationship the way your game tracks it (PULSE then builds on it).
   setRelationship(id, value, trust) { const n = this._npc(id); n.relationship.value = Math.max(0, Math.min(100, value)); if (trust != null) n.relationship.trust = Math.max(0, Math.min(100, trust)); return { ...n.relationship }; }
   setCircumstances(id, flags) { const c = this._npc(id).circumstances; for (const [k, v] of Object.entries(flags)) { if (v === false || v == null) delete c[k]; else c[k] = v; } return { ...c }; }
@@ -227,6 +235,49 @@ export class Pulse {
   }
   pendingInitiation(id) { return json(this._npc(id).initiation.pending); }
 
+  // ---------- 15. beliefs and observe() (PULSE 3.0) ----------
+  // Something happened in the game. event: { text?, facts?: { actor, act, target?, object?, place?, tags?, salience?, importance? },
+  //   witnesses: [npcId | { id, distance?, sure?, strength? }] }. opts: { now }. Each witness may notice it, remembers it and updates beliefs.
+  observe(event, opts) {
+    const env = this._env(opts);
+    const r = observeEvent(event, { now: env.now, seed: this.seed, world: this._world, eventId: 'e' + (this.eventSeq + 1), npcs: this.npcs });
+    this.eventSeq++; return json(r);
+  }
+  // Someone tells an NPC something. fact: { from (NPC id or 'player'), subject, relation, object?, negated?, tags?, strength?, source? }
+  inform(id, fact, opts) {
+    const npc = this._npc(id), env = this._env(opts);
+    if (fact?.from && fact.from !== 'player' && !this.npcs.has(fact.from)) throw new Error(`inform: unknown teller ${fact.from}`);
+    const r = informNpc(npc, fact, { now: env.now, world: this._world, eventId: 'e' + (this.eventSeq + 1) }); this.eventSeq++; return json(r);
+  }
+  // Put a belief in directly: backstory, a story fact (locked), or a cover story (isLie). spec: { subject, relation, object?, negated?,
+  //   confidence? (0-1, default 1), locked?, isLie?, tags? }
+  believe(id, spec, opts = {}) { const npc = this._npc(id); return json(viewBelief(this._believe(npc, spec, opts.now ?? 0))); }
+  _believe(npc, spec, now) {
+    ensureBeliefState(npc);
+    if (!spec || typeof spec !== 'object') throw new Error('believe: expected { subject, relation, object, ... }');
+    for (const k of Object.keys(spec)) if (!['subject', 'relation', 'object', 'negated', 'confidence', 'locked', 'isLie', 'tags'].includes(k)) throw new Error(`believe: unknown field "${k}"`);
+    if (spec.locked && spec.isLie) throw new Error('believe: a lie cannot be a locked fact (lock the truth, and give the lie separately)');
+    const t = normTriple(spec), rel = this._world.relations;
+    const against = npc.beliefs.all().filter(b => clashes(t, b, rel));
+    if (!this._world.rules.canLie) {
+      if (spec.isLie && against.some(b => b.locked)) throw new Error(`rule:canLie: NPC ${npc.id} may not lie about a locked story fact (the world's rules say canLie: false)`);
+      if (spec.locked && against.some(b => b.isLie)) throw new Error(`rule:canLie: NPC ${npc.id} already lies about this, and the world's rules say canLie: false`);
+    }
+    if (spec.locked) for (const b of against) if (!b.locked && !b.isLie) npc.beliefs.remove(b.id);   // a story fact settles what the NPC thought before
+    return npc.beliefs.set({ ...spec, source: 'backstory' }, { now });
+  }
+  // query: { subject?, relation?, object?, negated?, minConfidence?, includeLies?, lockedOnly?, limit? } -> beliefs, most certain first
+  beliefs(id, query = {}) { const npc = this._npc(id); return json((npc.beliefs?.query(query) ?? []).map(viewBelief)); }
+  // Who this NPC knows: setPerson(id, otherId, { trust?, closeness?, tie? }) merges; null removes the person.
+  setPerson(id, otherId, entry) {
+    const npc = this._npc(id); ensureBeliefState(npc);
+    if (typeof otherId !== 'string' || !otherId || otherId === id) throw new Error('setPerson: otherId must be another person\'s id');
+    if (entry === null) { delete npc.people[otherId]; return null; }
+    npc.people[otherId] = { ...(npc.people[otherId] ?? {}), ...normPerson(entry, `setPerson(${id}, ${otherId})`) };
+    return { ...npc.people[otherId] };
+  }
+  people(id) { return json(this._npc(id).people ?? {}); }
+
   // ---------- 9. memories ----------
   // query: { now, tags?, kinds?, topic?, limit? }
   recall(id, query) { return json(this._npc(id).memory.recall(query).map(r => ({ id: r.memory.id, kind: r.memory.kind, summary: r.memory.summary, strength: r.strength, relevance: r.relevance, importance: r.memory.importance, tags: r.memory.tags, data: r.memory.data, at: r.memory.createdAt }))); }
@@ -241,6 +292,7 @@ export class Pulse {
   exportState() {
     const s = { pulseVersion: PULSE_VERSION, stateVersion: STATE_VERSION, seed: this.seed, packs: [...this.content.packs], npcs: this.npcIds().map(id => this.exportNpc(id)), pendingEvents: json(this.events) };
     if (this._world !== DEFAULT_WORLD) s.world = json(this._world.card);   // saves made without a world card stay exactly as in 2.1
+    if (this.eventSeq) s.eventSeq = this.eventSeq;
     return s;
   }
   importState(state, { now = 0 } = {}) {
@@ -250,6 +302,7 @@ export class Pulse {
     const world = state.world != null ? defineWorld(state.world) : null;   // validate before changing anything
     const restored = state.npcs.map(rec => restoreNpc(rec, { now, content: this.content }));
     if (world) this.setWorld(world);
+    this.eventSeq = Number.isInteger(state.eventSeq) ? state.eventSeq : 0;
     this.npcs.clear(); for (const npc of restored) this.npcs.set(npc.id, npc); this.events = json(state.pendingEvents ?? []);
     if (state.seed && state.seed !== this.seed) { this.seed = state.seed; this.conversations.seed = state.seed; this.initiation.seed = state.seed; }
     return this.npcIds();

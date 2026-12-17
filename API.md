@@ -247,7 +247,8 @@ pulse.explain('ava', { now });                                  // the numbers d
 
 `recall` options: `tags`, `kinds`, `topic`, `limit` (default 5), `minStrength` (default 5), `touch: true` to refresh what you surface.
 Memory kinds: `conversation topic positive negative promise promise_kept promise_broken gift favour shared_experience conflict apology
-reconciliation`.
+reconciliation episode`. `episode` (3.0) is what `observe()` and `inform()` store; it does not count toward the NPC's feelings about the player.
+`recall` defaults to memories about the player; pass `subject: 'rose'` for episodes about someone else, `subject: null` for all.
 
 ## 10. Events for the host game
 
@@ -356,6 +357,8 @@ Pass the same card as the `world` constructor option to set it up front. Card fi
 | `words` | the game's own word lists, `{ slot: [words] }` (`places`, `jobs`, `vehicles`, `items`, `money`, or any slot name); they fill dialogue slots later |
 | `actionDefs` | the game's own NPC actions, `{ arrest: { startsConversation: false, label: 'arrest the target' } }`, on top of the built-in ones |
 | `moves` | extra conversational move ids, on top of the built-in ones |
+| `relations` | belief relations that hold one object at a time, `{ alibi: { exclusive: true } }` (see *15. Beliefs*) |
+| `implies` | imply rules on top of the built-in ones; same `id` replaces one, `{ id, disabled: true }` removes it (see *15. Beliefs*) |
 | `rules` | what NPCs may do and say (below) |
 
 | rule | default | effect |
@@ -389,6 +392,79 @@ the current world. All five methods are bridge methods.
 
 Lower-level: `defineWorld(card)`, `checkAction(world, action, ctx)`, `maskActions`, `allowedActions`, `fallbackAction`, `checkMove`,
 `checkLine`, `gateLine(world, text)` -> `{ text, blocked }`, `wordsFor(world, slot)`, `describeWorld`, `DEFAULT_WORLD`, `NPC_ACTIONS`, `MOVES`.
+
+## 15. Beliefs and observe() (PULSE 3.0)
+
+The second piece of PULSE 3.0 (`pulse-beliefs.mjs`, `pulse-observe.mjs`). Each NPC keeps its own beliefs about the player, other NPCs and
+the world, as fact triples with a confidence, so NPCs hold rumours, are wrong, and lie. Beliefs come from what the game reports.
+
+```js
+pulse.observe({
+  text: 'The player drove into the park in a nice car',                         // flavour, and the memory's summary
+  facts: { actor: 'player', act: 'arrive', object: 'car', place: 'park', tags: ['vehicle', 'expensive'] },
+  witnesses: [{ id: 'rose', distance: 10 }, 'bisi'],
+}, { now });
+// -> { eventId, understood: true, facts, witnesses: [{ npcId: 'rose', noticed, chance, source: 'saw', memoryId,
+//      beliefs: [{ subject: 'player', relation: 'owns', object: 'car', confidence: 0.9, change: 'new', rule, ... },
+//                { subject: 'player', relation: 'is', object: 'rich', confidence: 0.27, source: 'inferred', ... }, ...],
+//      contradictions: [], surprise: 0, cornered: false, emotions: {} }, ...] }
+pulse.inform('bisi', { from: 'rose', subject: 'player', relation: 'owns', object: 'car', tags: ['expensive'] }, { now });   // heard: 0.4 x trust 70 = 0.28
+pulse.beliefs('bisi', { subject: 'player', minConfidence: 0.2 });              // -> beliefs, most certain first
+pulse.believe('mara', { subject: 'victor', relation: 'killed_by', object: 'mara', locked: true });   // a story fact
+pulse.setPerson('bisi', 'rose', { trust: 70, closeness: 60, tie: 'friend' });  // who an NPC knows, and how much they trust them
+pulse.people('bisi');                                                          // -> { rose: { trust: 70, closeness: 60, tie: 'friend' } }
+```
+
+**`observe(event, { now })`** runs the first four steps of the pipeline for every witness:
+
+1. *Intake*: `facts` are what PULSE relies on: `actor` and `act` (required), `target`, `object`, `place`, `tags`, and optionally
+   `salience` (0-1, how unusual the sight is: cars are rare in the park) and `importance` (0-100, overrides the memory's importance).
+   `text` alone is remembered but teaches no beliefs yet: the input classifier that reads free text is build step 8.
+2. *Perception*: a witness (`'rose'` or `{ id, distance?, sure?, strength? }`) notices with a chance that is 1 up close (or with no
+   distance), falls off over 40 m, and is lifted by salience: the event happening to them, family, partners, friends, the player (more the
+   stronger their feelings), rare sights. `sure: true` always notices. The roll is seeded. `'player'` in the list is skipped.
+3. *Memory*: an `episode` memory, with `data.source` (`saw`, or `told` / `heard` and `data.from`) and the facts.
+4. *Belief*: the event rules turn the facts into triples and the belief rules add what follows (below).
+
+**`inform(id, { from, subject, relation, object?, negated?, tags?, strength?, source? }, { now })`**: someone tells an NPC something,
+`from` an NPC id or `'player'`. The source is `told` when the teller is who the fact is about, otherwise `heard`; pass `source` to say
+otherwise (`saw` for evidence the player shows). Gossip between NPCs (build step 5) will use this.
+
+**`believe(id, { subject, relation, object?, negated?, confidence? (0-1, default 1), locked?, isLie?, tags? })`** puts a belief in directly:
+backstory, a locked story fact, or a cover story (`isLie`). `registerNpc({ ..., beliefs: [...], people: {...} })` does the same at creation.
+
+A belief: `{ id, subject, relation, object, negated, confidence (0-1), source, from, locked, isLie, exposed? (lies), tags, firstAt,
+updatedAt, evidence (how many times supported), episodes (memory ids), rule (the imply rule that made it, if any) }`.
+
+| update | rule |
+|---|---|
+| source weight `w` | saw 0.9 · told 0.6 · heard 0.4 x trust in the teller (0-100, from `setPerson`, else the NPC's trust slider; for the player, their earned trust) · worked out 0.3 |
+| supporting evidence | `c <- c + (1 - c) x w x strength` |
+| contradicting evidence | `c <- c x (1 - w x strength)`; below 0.1 the belief is dropped and the new evidence takes its place. If the old belief survives stronger than the new evidence, the new evidence is discounted. |
+| contradiction | the same fact with the other sign (`negated`), or another object for an exclusive relation (`lives_in, works_as, works_at, married_to, killed_by, alibi`, plus the card's `relations`) |
+| locked | never moved by evidence; evidence against it is discounted (reported as `effect: 'held'`). Locking a fact clears ordinary beliefs that contradict it. |
+| lie | a claim the NPC makes while knowing better; hidden from `beliefs()` unless `includeLies: true`. Contradicting evidence wears it down (`effect: 'weakened'`, then `'exposed'` below 0.1) and corners the NPC: anxious, stressed and embarrassed rise. It is never dropped. Lying about a locked fact needs the world rule `canLie: true` (`rule:canLie` error otherwise). |
+| surprise | a belief knocked down raises excitement and anxiety, by how much confidence it lost (`surprise` in the result) |
+| limits | 300 beliefs per NPC (the least certain ordinary ones go first; locked facts and lies stay); episodes share the 200-memory cap |
+
+**Imply rules** are plain data. Event rules (`on: 'event'`) turn facts into triples; belief rules turn a belief into another, worked out at
+0.3 x the premise's confidence. `$field` reads the event (`$actor $act $target $object $place`) or the belief (`$subject $relation $object`);
+`'a|b'` takes the first that is set. Built-in:
+
+| id | gives |
+|---|---|
+| `event_act` | (actor, act, target or place or object), with the event's tags |
+| `event_place` | (actor, seen_at, place) |
+| `event_owns_vehicle` / `event_owns_bought` | (actor, owns, object) when it is a `vehicle`, or the act is buy / wear / own |
+| `rich` | owns something `expensive` or `luxury` -> (owner, is, rich) |
+| `thief`, `criminal`, `violent`, `kind`, `generous`, `reckless` | anything tagged `theft`, `crime`, `violence`, `kindness`, `generosity`, `reckless` -> (subject, is, ...) |
+
+A card adds its own: `implies: [{ id, on?: 'event' | 'belief', when: { act?, tags?, anyTags?, has? } | { relation?, subject?, object?, tags?,
+anyTags?, negated? }, then: { subject, relation, object?, negated? }, source?: 'same' | 'inferred', keepTags? }]`. Chains stop after two steps.
+
+The save holds beliefs and people per NPC, and the event counter; none of these appear in a save until they are used. All six methods are
+bridge methods. Lower-level: `BeliefStore`, `BELIEF_SOURCES`, `BELIEF_LIMITS`, `RELATIONS`, `DEFAULT_IMPLIES`, `eventTriples`, `impliedBy`,
+`learn`, `clashes`, `sourceWeight`, `observeEvent`, `informNpc`, `noticeChance`, `personSalience`, `trustIn`, `PERCEPTION`, `TIES`.
 
 ## Lower-level modules
 

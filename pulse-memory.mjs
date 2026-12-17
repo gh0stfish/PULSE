@@ -39,6 +39,7 @@ export const KINDS = {
   conflict:           { importance: 60, halfLife: 720,  valence: -60, label: 'a conflict' },
   apology:            { importance: 45, halfLife: 240,  valence: 25,  label: 'an apology' },
   reconciliation:     { importance: 65, halfLife: 720,  valence: 60,  label: 'a reconciliation' },
+  episode:            { importance: 30, halfLife: 336,  valence: 0,   label: 'something that happened' },   // 3.0: observe() / inform()
 };
 export const KIND_IDS = Object.keys(KINDS);
 
@@ -240,7 +241,7 @@ export class NpcMemory {
     for (const m of this._list) {
       if (m.subject !== 'player') continue;
       const s = strengthAt(m, now) / 100, w = s * (0.3 + m.importance / 100);
-      if (m.kind !== 'topic' && m.kind !== 'promise') { sNum += m.valence * w; sDen += w; }
+      if (m.kind !== 'topic' && m.kind !== 'promise' && m.kind !== 'episode') { sNum += m.valence * w; sDen += w; }   // sightings are not feelings
       switch (m.kind) {
         case 'promise_kept': if (m.data.by === 'player') { trust += m.importance * s * 0.4; kept++; } break;
         case 'promise_broken': if (m.data.by === 'player') { trust -= m.importance * s * (m.data.betrayal ? 2.2 : 1.1); broken++; if (m.data.betrayal) betrayals++; } break;

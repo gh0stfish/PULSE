@@ -14,6 +14,8 @@
 
 // What PULSE 3.0 can ask the game to have an NPC do. `startsConversation` actions need the NPC to go up to the target and talk, so the
 // `canStartConversations: false` rule masks them when the target is the player. The first ten are 2.1's reaction behaviours.
+import { RELATIONS, validateRelations, validateImplies, mergeImplies } from './pulse-beliefs.mjs';
+
 export const NPC_ACTIONS = Object.freeze({
   praise:        { startsConversation: false, label: 'praise the act' },
   laugh:         { startsConversation: false, label: 'laugh it off' },
@@ -37,7 +39,7 @@ export const MOVES = Object.freeze(['greet', 'farewell', 'answer', 'ask', 'clari
   'deflect', 'confess', 'panic', 'confront', 'warn', 'thank', 'apologise', 'gossip', 'refuse', 'agree']);
 
 export const WORLD_VERSION = 1;
-const CARD_FIELDS = new Set(['id', 'genre', 'setting', 'era', 'tone', 'description', 'words', 'rules', 'actionDefs', 'moves']);
+const CARD_FIELDS = new Set(['id', 'genre', 'setting', 'era', 'tone', 'description', 'words', 'rules', 'actionDefs', 'moves', 'relations', 'implies']);
 const RULE_FIELDS = new Set(['canStartConversations', 'canRemark', 'canLie', 'actions', 'forbidActions', 'moves', 'forbidMoves',
   'forbidWords', 'forbidLineTags', 'maxLineLength', 'fallbackLine']);
 const ID = /^[a-z][a-z0-9_]*$/;
@@ -99,6 +101,10 @@ export function defineWorld(card = {}) {
   const extraMoves = strList(card.moves, 'moves');
   for (const m of extraMoves) if (!ID.test(m)) fail(`moves: move id "${m}" must be lower-case letters, digits and _`);
   out.moves = extraMoves;
+  // Belief vocabulary (step 2): exclusive relations, and imply rules on top of the built-in ones.
+  const wrap = (fn) => { try { return fn(); } catch (e) { fail(e.message); } };
+  out.relations = wrap(() => validateRelations(card.relations));
+  out.implies = wrap(() => validateImplies(card.implies));
   const actions = { ...NPC_ACTIONS, ...actionDefs };
   const knownActions = new Set(Object.keys(actions)), knownMoves = new Set([...MOVES, ...extraMoves]);
 
@@ -124,6 +130,7 @@ export function defineWorld(card = {}) {
   if (defaultWorld && JSON.stringify(out) === JSON.stringify(defaultWorld.card)) return defaultWorld;   // a card that sets nothing is the default world
 
   const world = { version: WORLD_VERSION, card: out, actions, moves: [...knownMoves], rules, words,
+    relations: { ...RELATIONS, ...out.relations }, implies: mergeImplies(out.implies),
     _forbid: rules.forbidWords.map(w => [w, new RegExp(`(?<![\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')}(?![\\p{L}\\p{N}])`, 'iu')]) };
   Object.defineProperty(world, '_forbid', { enumerable: false });
   return deepFreeze(world);
