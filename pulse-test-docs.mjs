@@ -70,5 +70,15 @@ section('Docs5. Snippets run');
   const p4 = new Pulse({ time: { hoursPerDay: 20, slots: [{ id: 'morning', from: 4, to: 9 }, { id: 'afternoon', from: 9, to: 14 }, { id: 'evening', from: 14, to: 18 }], fallbackSlot: 'night', quietSlots: ['night'] } });
   check(p4.clockInfo({ now: 25 }).slot === 'morning', 'INTEGRATING clock snippet'); }
 
+section('Docs6. The API.md 3.0 snippets run as written, and say what they return');
+{ const block = (heading) => { const part = docs['API.md'].split(/\n## /).find(x => x.startsWith(heading)); return /```js\n([\s\S]*?)```/.exec(part)?.[1]; };
+  const run = (code, setup) => { const pulse = new Pulse({ seed: 'docs' }); setup?.(pulse);
+    try { new Function('pulse', 'now', code)(pulse, 5); return { pulse, ok: true }; } catch (e) { console.log('   ', e.message); return { pulse, ok: false }; } };
+  const w = block('14.');
+  check(w, 'API.md section 14 has a code block');
+  const r14 = run(w, (p) => p.registerNpc({ id: 'mara' }));
+  check(r14.ok, 'section 14 snippet runs');
+  check(r14.pulse.checkAction('seek', { target: 'player' }).rule === 'canStartConversations' && r14.pulse.checkLine('Damn, nice car.').match === 'damn', 'section 14: the results its comments give'); }
+
 console.log(`\n${passed} passed, ${failures} failed`);
 if (failures) process.exit(1);
