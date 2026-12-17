@@ -7,7 +7,7 @@ new calls behaves exactly as before, output for output**, and old saves load unc
 
 | Step | Added | Changes for existing code |
 |---|---|---|
-| 1. World card and rules mask | `pulse-world.mjs`; `world` constructor option; `setWorld`, `getWorld`, `checkAction`, `allowedActions`, `checkLine` (also bridge methods); `--world` server option | None unless you set a world card with rules. With rules, `react()` may replace a forbidden `behaviour` with a milder one (or `null`) and drop its `npc_reaction` event; NPC lines that break line rules become the fallback line; `pollInitiations` returns `[]` and NPC-initiated conversations are refused when `canStartConversations` is `false`; results that were changed carry a `blocked` list. `exportState()` gains a `world` field only when the card sets something. |
+| 1. World card and rules mask | `pulse-world.mjs`; `world` constructor option; `setWorld`, `getWorld`, `checkAction`, `allowedActions`, `checkLine` (also bridge methods); `--world` server option | None unless you set a world card with rules. With rules, `react()` may replace a forbidden `behaviour` with a milder one (or `null`) and drop its `npc_reaction` event; NPC lines that break line rules (text, move or tags) become the fallback line; threads the rules rule out are not offered; `pollInitiations` returns `[]` and NPC-initiated conversations are refused when `canStartConversations` is `false`; results that were changed carry a `blocked` list. `exportState()` gains a `world` field only when the card sets something. |
 
 
 **Nothing needs to be converted by hand.** PULSE 1 profiles, NPC records and PULSE 2.0 saves keep working.

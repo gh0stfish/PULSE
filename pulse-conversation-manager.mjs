@@ -40,6 +40,8 @@ export const END_HOOKS = {
   favour_ask:      { good: [['favour', 'small']] },
 };
 
+// The conversational move of a 2.1 thread line (conflict threads: 'confront'), so move rules apply to conversations too.
+export const LINE_MOVES = Object.freeze({ open: 'greet', reply: 'answer', close: 'farewell', remark: 'remark' });
 const PLAYER_VOICE = Object.freeze({ ts: {} });   // the player's own lines are not NPC speech, so the world's line rules skip them
 
 export class ConversationManager {
@@ -70,13 +72,22 @@ export class ConversationManager {
       item: vars.item ?? 'gift', text: vars.text ?? '', topic: vars.topic ?? 'it',
     });
   }
-  // Pick a tone variant (weighted by this NPC's voice) and a line within it.
-  _say(sayObj, voice, rng, vars) {
+  // Pick a tone variant (weighted by this NPC's voice) and a line within it. `meta` = { threadId, part: open|reply|close|remark }
+  // describes the line for the world's line rules (lineGate), which see its move and tags, not only its text.
+  _say(sayObj, voice, rng, vars, meta = null) {
     const tones = Object.keys(sayObj).filter(t => sayObj[t]?.length);
     const ws = tones.map(t => [t, Math.pow(Math.max(1, voice.ts[t] ?? 40) / 100, TUNING.toneSharpness)]), tot = ws.reduce((a, [, w]) => a + w, 0);
     let x = rng() * tot, tone = ws[ws.length - 1][0]; for (const [t, w] of ws) { x -= w; if (x <= 0) { tone = t; break; } }
     const lines = sayObj[tone], text = this._fill(lines[Math.floor(rng() * lines.length)], vars);
-    return { tone, text: this.lineGate && voice !== PLAYER_VOICE ? this.lineGate(text) : text };   // lineGate: the world's line rules (set by the SDK)
+    return { tone, text: voice !== PLAYER_VOICE ? this._gate(text, tone, meta) : text };
+  }
+  // The world's line rules (lineGate, set by the SDK) on one NPC line, with its move and tags.
+  _gate(text, tone, meta) {
+    if (!this.lineGate || text == null) return text;
+    const t = meta?.threadId ? this.threads[meta.threadId] : null, part = meta?.part ?? 'reply';
+    const move = t?.category === 'conflict' && part !== 'close' && part !== 'remark' ? 'confront' : LINE_MOVES[part];
+    const tags = [tone && `tone:${tone}`, t && `category:${t.category}`, meta?.threadId && `thread:${meta.threadId}`, meta?.intent && `intent:${meta.intent}`].filter(Boolean);
+    return this.lineGate(text, { move, tags });
   }
   chooseActivity(npc, rng) {   // the activity an NPC proposes: social/risk fit, tag preferences, a little randomness
     const p = npc.profile.personality, tr = npc.profile.traits, ws = Object.entries(this.content.activities).map(([id, a]) => {
@@ -136,7 +147,7 @@ export class ConversationManager {
     const conv = { id: `${npc.id}#${npc.conversation.seq + 1}`, threadId, nodeId: t.entry[initiator], step: 0, vars: { slot: PLAN_SLOT[env.slot] ?? 'tonight' } };
     if (t.proposeActivity) conv.vars.activity = this.chooseActivity(npc, this._rng(npc, conv, 'activity'));
     const node = this._node(t, conv.nodeId); if (!node?.say) return null;
-    return this._say(node.say, this._voice(npc, env), this._rng(npc, conv, 'say'), conv.vars);
+    return this._say(node.say, this._voice(npc, env), this._rng(npc, conv, 'say'), conv.vars, { threadId, part: initiator === 'npc' ? 'open' : 'reply' });
   }
 
   current(npc) { return npc.conversation.active; }
@@ -153,7 +164,7 @@ export class ConversationManager {
     const live = this._live(npc); if (!live) return { ok: false, reason: 'no_active_conversation' };
     const { conv, t } = live, node = this._node(t, conv.nodeId), voice = this._voice(npc, env);
     let npcText = null, tone = null;
-    if (node.say) { const s = this._say(node.say, voice, this._rng(npc, conv, 'say'), conv.vars); npcText = s.text; tone = s.tone; }
+    if (node.say) { const s = this._say(node.say, voice, this._rng(npc, conv, 'say'), conv.vars, { threadId: conv.threadId, part: conv.step === 0 && conv.initiator === 'npc' ? 'open' : 'reply' }); npcText = s.text; tone = s.tone; }
     else if (conv.lastReply?.text) { npcText = conv.lastReply.text; tone = conv.lastReply.tone; }
     const view = { ok: true, ended: false, conversationId: conv.id, threadId: conv.threadId, nodeId: conv.nodeId, initiator: conv.initiator, step: conv.step, speaker: 'npc', npcText, tone, remark: null, options: [], events: [] };
     if (conv.step === 0 && !conv.remarked) { view.remark = this._remark(npc, t, conv, voice, env); conv.remarked = true; }
@@ -182,7 +193,7 @@ export class ConversationManager {
     const st = stimulusFromMemory(m, cands[0].strength); if (st && ['promise_broken', 'conflict'].includes(st.type)) stimulate(npc.emotions, npc.profile, { type: st.type, magnitude: st.magnitude * 0.25 }, env.now);
     const vars = { item: m.data.item, text: m.data.text, activity: m.data.activity ? this.content.activityPhrases[m.data.activity] ?? m.data.activity : undefined };
     const say = Object.fromEntries(Object.entries(R[m.kind]).map(([k, v]) => [k, [v]]));
-    const s = this._say(say, voice, rng, vars); return { memoryId: m.id, kind: m.kind, text: s.text };
+    const s = this._say(say, voice, rng, vars, { threadId: conv.threadId, part: 'remark' }); return { memoryId: m.id, kind: m.kind, text: s.text };
   }
 
   // ---------- choose ----------
@@ -197,7 +208,7 @@ export class ConversationManager {
     if (opt.intent) {
       const sit = { activity: opt.activity ?? conv.vars.activity, size: opt.favourSize, messageIndex: conv.step, availability: env.availability };
       const r = opt.intent === 'hangout' ? decideInvitation(npc, { ...sit }, denv) : decideRequest(npc, { size: opt.favourSize ?? 'small', messageIndex: conv.step, availability: env.availability }, denv);
-      outcome = r.outcome; score = r.debug?.score ?? null; conv.lastReply = { outcome, text: r.text, tone: r.tone };
+      outcome = r.outcome; score = r.debug?.score ?? null; conv.lastReply = { outcome, text: this._gate(r.text, r.tone, { threadId: conv.threadId, part: 'reply', intent: opt.intent }), tone: r.tone };   // decision replies pass the line rules too
       if (opt.intent === 'hangout') { if (outcome === 'accept') conv.vars.activity = opt.activity ?? conv.vars.activity; if (r.altActivity) conv.vars.counterActivity = r.altActivity; }
       else conv.vars.favourSize = opt.favourSize ?? 'small';
       add(applyInteraction(npc, opt.intent, r, env.now));
@@ -235,7 +246,7 @@ export class ConversationManager {
   _finish(npc, t, conv, node, env, events, consequences, reason = null) {
     const result = reason ?? node.result ?? 'neutral', voice = this._voice(npc, env);
     let closing = null, tone = null;
-    if (node.say) { const s = this._say(node.say, voice, this._rng(npc, conv, 'say'), conv.vars); closing = s.text; tone = s.tone; }
+    if (node.say) { const s = this._say(node.say, voice, this._rng(npc, conv, 'say'), conv.vars, { threadId: conv.threadId, part: 'close' }); closing = s.text; tone = s.tone; }
     else if (conv.lastReply?.text) { closing = conv.lastReply.text; tone = conv.lastReply.tone; }
     if (node.emit) events.push(this._event(npc, conv, node.emit, env));
     const add = (r) => { consequences.relationshipDelta += r.relationshipDelta ?? 0; consequences.trustDelta += r.trustDelta ?? 0; for (const [k, v] of Object.entries(r.emotionChanges ?? {})) consequences.emotionChanges[k] = (consequences.emotionChanges[k] ?? 0) + v; };

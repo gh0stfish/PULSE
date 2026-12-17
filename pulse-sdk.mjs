@@ -23,7 +23,7 @@ import { createContent, resolveStimulus, describeContent } from './pulse-content
 import { makeClock } from './pulse-time.mjs';
 import { evaluateReaction, opinionOf, attitudeToward, conformity } from './pulse-reactions.mjs';
 import { applyReaction } from './pulse-effects.mjs';
-import { defineWorld, DEFAULT_WORLD, checkAction, fallbackAction, maskActions, checkLine, gateLine, describeWorld } from './pulse-world.mjs';
+import { defineWorld, DEFAULT_WORLD, checkAction, fallbackAction, maskActions, checkLine, gateLine, describeWorld, excludedByRules } from './pulse-world.mjs';
 
 export const PULSE_VERSION = '2.1.0';
 const SOCIAL_INTENTS = ['greet', 'check_in', 'compliment', 'tease', 'ask_advice'];
@@ -39,6 +39,7 @@ export class Pulse {
     if (options.threads) this.content = { ...this.content, threads: options.threads };
     this.clock = makeClock(options.time ?? {});
     this.npcs = new Map(); this.events = [];
+    this._exclude = { threads: options.excludeThreads ?? [], categories: options.excludeCategories ?? [] };   // the host's own exclusions
     this.conversations = new ConversationManager({ content: this.content, seed: this.seed, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories, endHooks: options.endHooks });
     this.initiation = new InitiationPlanner({ content: this.content, clock: this.clock, seed: this.seed, globalMaxPerDay: options.globalMaxPerDay, rate: options.initiationRate,
       unansweredLimit: options.unansweredLimit, nudgeAfterHours: options.nudgeAfterHours, excludeThreads: options.excludeThreads, excludeCategories: options.excludeCategories });
@@ -53,7 +54,12 @@ export class Pulse {
   setWorld(card) {
     this._world = defineWorld(card ?? {});
     // Every NPC line from a conversation passes the line rules on its way out.
-    this.conversations.lineGate = this._world === DEFAULT_WORLD ? null : (text) => gateLine(this._world, text).text;
+    this.conversations.lineGate = this._world === DEFAULT_WORLD ? null : (text, meta) => gateLine(this._world, text, meta).text;
+    // Threads the rules rule out are not offered at all (not run on fallback lines), on top of the host's own exclusions.
+    const ex = excludedByRules(this._world);
+    for (const part of [this.conversations, this.initiation]) {
+      part.excludeThreads = new Set([...this._exclude.threads, ...ex.threads]); part.excludeCategories = new Set([...this._exclude.categories, ...ex.categories]);
+    }
     return this.getWorld();
   }
   getWorld() { return describeWorld(this._world); }
@@ -63,7 +69,7 @@ export class Pulse {
   allowedActions(opts = {}) { return maskActions(this._world, opts.candidates, opts); }
   // line: a string or { text, tags?, move? }. -> { ok, rule?, reason?, match? }
   checkLine(line) { return checkLine(this._world, line); }
-  _gate(text, blocked, what) { const g = gateLine(this._world, text); if (g.blocked) blocked.push({ what, ...g.blocked }); return g.text; }
+  _gate(text, blocked, what, meta) { const g = gateLine(this._world, text, meta); if (g.blocked) blocked.push({ what, ...g.blocked }); return g.text; }
 
   // ---------- 1/2. profiles and state ----------
   // spec: { id, name?, pulse? (existing PULSE profile), seed?, presetId?, personality?, traits?, communication?, relationship?, trust?, now?, flags?, circumstances? }
@@ -111,7 +117,9 @@ export class Pulse {
     const blocked = [], act = checkAction(this._world, r.behaviour, { target: 'player' });
     if (!act.ok) { const instead = fallbackAction(this._world, r.behaviour, { target: 'player' }); blocked.push({ what: 'behaviour', value: r.behaviour, replacedBy: instead, rule: act.rule, reason: act.reason }); r.behaviour = instead; }
     if (r.lines.length && !this._world.rules.canRemark) { blocked.push({ what: 'lines', rule: 'canRemark', reason: 'NPCs may not speak to the player unprompted' }); r.lines = []; r.speaks = false; r.tone = null; }
-    r.lines = r.lines.map(l => this._gate(l, blocked, 'line'));
+    const said = act.ok ? r.behaviour : blocked[0].value;   // the line's move follows what the NPC meant to do
+    const meta = { move: said === 'confront' ? 'confront' : said === 'thank' ? 'thank' : 'remark', tags: [r.tone && `tone:${r.tone}`, `reaction:${r.reaction}`].filter(Boolean) };
+    r.lines = r.lines.map(l => this._gate(l, blocked, 'line', meta));
     if (r.followUp && !this._world.rules.canStartConversations) { blocked.push({ what: 'followUp', value: r.followUp, rule: 'canStartConversations', reason: 'NPCs may not start conversations with the player' }); r.followUp = null; }
     let effects = null;
     if (opts.apply !== false) {
@@ -156,7 +164,7 @@ export class Pulse {
     if (result.forgiveness?.choice === 'forgive') events.push({ type: 'apology_accepted', npcId: id, at: env.now });
     if (effects.reconciled) events.push({ type: 'conflict_resolved', npcId: id, at: env.now });
     this._emit(events);
-    const blocked = []; if (result.text != null) result.text = this._gate(result.text, blocked, 'line');
+    const blocked = []; if (result.text != null) result.text = this._gate(result.text, blocked, 'line', { move: intent === 'greet' ? 'greet' : 'answer', tags: [result.tone && `tone:${result.tone}`, `intent:${intent}`].filter(Boolean) });
     return json({ npcId: id, intent, outcome: result.outcome, tone: result.tone ?? null, text: result.text ?? null, altActivity: result.altActivity ?? null, ...(blocked.length ? { blocked } : {}),
       explanation: { score: result.debug?.score ?? null, gates: result.debug?.gates ?? [], bias: result.bias ?? null, forgiveness: result.forgiveness ?? null },
       effects: { relationship: Math.round(effects.relationshipDelta * 10) / 10, trust: effects.trustDelta, emotions: effects.emotionChanges },
@@ -218,7 +226,11 @@ export class Pulse {
     return json(list);
   }
   // Ask one NPC without committing anything (for debugging and tooling): would they reach out now, and which threads are blocked and why?
-  inspectInitiation(id, opts) { const npc = this._npc(id), env = this._env(opts), c = this.initiation.candidates(npc, env); return json({ limits: this.initiation.limits(npc), state: this.initiation.stateOf(npc, env), slot: env.slot, candidates: c.candidates, blocked: c.blocked }); }
+  inspectInitiation(id, opts) {
+    const npc = this._npc(id), env = this._env(opts), c = this.initiation.candidates(npc, env);
+    return json({ limits: this.initiation.limits(npc), state: this.initiation.stateOf(npc, env), slot: env.slot, candidates: c.candidates, blocked: c.blocked,
+      ...(this._world.rules.canStartConversations ? {} : { rule: 'canStartConversations' }) });   // the world's rules stop every candidate
+  }
   // The player opened an NPC-initiated message: start that conversation (the NPC speaks first).
   openInitiation(id, opts) {
     const npc = this._npc(id), p = npc.initiation.pending, threadId = opts.threadId ?? p?.threadId;
