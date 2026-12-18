@@ -88,7 +88,14 @@ section('Docs6. The API.md 3.0 snippets run as written, and say what they return
   check(!!s16, 'API.md section 16 has a code block');
   const r16 = run(s16, (p) => { p.registerNpc({ id: 'rose', people: { bisi: { closeness: 70, tie: 'friend' } } }); p.registerNpc({ id: 'bisi' }); });
   check(r16.ok, 'section 16 snippet runs');
-  check(r16.pulse.intentions('rose', { status: 'cancelled' }).length === 1 && r16.pulse.intentions('rose', { status: 'all' }).every(i => i.status !== 'pending' || i.action !== 'confront'), 'section 16: the scripted intention is cancelled as shown'); }
+  check(r16.pulse.intentions('rose', { status: 'cancelled' }).length === 1 && r16.pulse.intentions('rose', { status: 'all' }).every(i => i.status !== 'pending' || i.action !== 'confront'), 'section 16: the scripted intention is cancelled as shown');
+  const s17 = block('17.');
+  check(!!s17, 'API.md section 17 has a code block');
+  const r17 = run(s17, (p) => { p.registerNpc({ id: 'bo', personality: { assertiveness: 90, confidence: 85, impulsiveness: 10, empathy: 60, discipline: 30 }, traits: [], people: { carl: { closeness: 80, tie: 'friend' } } }); p.registerNpc({ id: 'carl' }); });
+  check(r17.ok, 'section 17 snippet runs');
+  { const L = r17.pulse.learning('bo'), done = r17.pulse.intentions('bo', { status: 'done' })[0];
+    check(done?.action === 'confront' && done.id === 'i1' && done.outcome?.r === -0.545 && done.outcome.reported === true, 'section 17: bo confronted (i1) and the failure gave r = -0.545, as the comment says');
+    check(L.outcomes === 1 && L.rbar === -0.0545 && L.actions.confront.size < 0.0669 && L.actions.confront.size > 0.066 && JSON.stringify(L.drift) === JSON.stringify({ assertiveness: -0.5 }), 'section 17: learning() as shown, then the next day: weights 1% smaller, assertiveness drifted down 0.5'); } }
 
 console.log(`\n${passed} passed, ${failures} failed`);
 if (failures) process.exit(1);

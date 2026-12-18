@@ -427,5 +427,91 @@ section('I16. Step 3 with steps 1 and 2: intentions obey the rules and the belie
   console.log(`  intentions in a save: ${bytes} bytes for 5 active + 10 finished`);
 }
 
+section('I17. Step 4 with steps 1-3: learning inside the rules');
+{ let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }, pick = (a) => a[Math.floor(rnd() * a.length)];
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const rules = () => ({ ...(rnd() < 0.5 ? { canStartConversations: false } : {}), ...(rnd() < 0.5 ? { forbidActions: ['confront', 'report', 'retaliate', 'seek', 'tell'].filter(() => rnd() < 0.4) } : {}),
+    ...(rnd() < 0.3 ? { forbidFacts: [{ relation: pick(['owns', 'steal', 'help']) }] } : {}) });
+  const p = new Pulse({ seed: 'learn-fuzz', world: { rules: rules() } });
+  for (const id of ids) p.registerNpc({ id, personality: { impulsiveness: Math.floor(rnd() * 100), assertiveness: Math.floor(rnd() * 100) }, people: Object.fromEntries(ids.filter(o => o !== id).map(o => [o, { closeness: Math.floor(rnd() * 100), tie: pick(['friend', 'coworker']) }])) });
+  let emitted = 0, reported = 0, broken = 0, overCap = 0, considered = 0;
+  for (let h = 0; h < 4000; h++) {
+    const o = p.observe({ facts: { actor: rnd() < 0.7 ? 'player' : pick(ids), act: pick(['steal', 'help', 'shove', 'arrive']), tags: ['crime', 'kindness', 'rudeness', 'vehicle', 'expensive'].filter(() => rnd() < 0.3),
+      morality: Math.round(rnd() * 200 - 100), severity: Math.round(rnd() * 100), ...(rnd() < 0.5 ? { target: pick(ids) } : {}), ...(rnd() < 0.4 ? { object: 'car' } : {}) }, witnesses: ids.filter(() => rnd() < 0.5) }, { now: h / 2 });
+    for (const w of o.witnesses) { const c = w.considered; if (!c) continue; considered++;
+      for (const [a, l] of Object.entries(c.learned ?? {})) if (Math.abs(l) > 0.3 * Math.abs(c.prior[a]) + 1e-9) overCap++; }
+    if (h % 600 === 300) p.setWorld({ rules: rules() });
+    if (h % 2 === 0) { p.tickAll({ now: h / 2 });
+      for (const e of p.drainEvents()) { if (e.type !== 'npc_action') continue; emitted++;
+        if (!p.checkAction(e.action, { target: e.to ?? e.target }).ok || (e.fact && !p.checkLine({ facts: [e.fact] }, { speaker: e.npcId }).ok)) broken++;
+        if (rnd() < 0.7) { const r = p.reportOutcome(e.npcId, e.intentionId, { outcome: Math.round((rnd() * 2 - 1) * 100) / 100, relationship: Math.round(rnd() * 10 - 5) }, { now: h / 2 + 0.1 }); if (r.ok) reported++; } } }
+  }
+  const weightsOk = ids.every(id => Object.values(p.npcs.get(id).learning?.w ?? {}).every(w => w.every(v => v >= -1 && v <= 1)));
+  const driftOk = ids.every(id => Object.values(p.learning(id)?.drift ?? {}).every(v => Math.abs(v) <= 10));
+  check(emitted > 200 && reported > 100 && considered > 2000, `4,000 events: ${considered} choices scored, ${emitted} actions emitted, ${reported} outcomes learned from`);
+  check(broken === 0 && overCap === 0, `zero masked actions or facts emitted (${broken}), the learned part never past 30% of the prior (${overCap})`);
+  check(weightsOk && driftOk, 'every weight stays in -1..1 and no temperament moves more than 10 from birth');
+  const saved = JSON.parse(JSON.stringify(p.exportState())), q = new Pulse({ seed: 'x' }); q.importState(saved);
+  check(same(q.exportState(), saved), 'the whole learned town saves and loads byte for byte');
+  const per = ids.map(id => JSON.stringify(p.exportNpc(id).learning).length);
+  console.log(`  learning state per NPC after 4,000 events: ${Math.min(...per)}-${Math.max(...per)} bytes`);
+  check(Math.max(...per) < 8000, 'the learning state of a busy NPC stays under 8 KB');
+}
+
+section('I18. One act, one reaction: observe() and react() for the same event');
+{ // A player theft in front of ana; the game may want both the 3.0 path (beliefs, intention) and react()'s spoken line.
+  const THEFT = (id) => ({ ...(id ? { id } : {}), facts: { actor: 'player', act: 'stole_wallet', target: 'vic', tags: ['crime'], morality: -80, severity: 80 }, witnesses: [{ id: 'ana', sure: true }] });
+  const town = () => { const p = new Pulse({ seed: 'once' }); p.registerNpc({ id: 'ana', relationship: 60, personality: { empathy: 85, discipline: 80, emotionalControl: 30 }, traits: [], people: { vic: { closeness: 70, tie: 'friend' } } });
+    p.setAttitudes('ana', { crime: -80 }); p.registerNpc({ id: 'vic' }); return p; };
+  const state = (p) => { const n = p.npcs.get('ana'); return { rel: n.relationship.value, trust: n.relationship.trust, emo: JSON.stringify(n.emotions), mem: n.memory.all().filter(m => m.kind !== 'episode').length }; };
+  // The hazard (kept for 2.1 and step 3 compatibility): with no shared id, PULSE cannot tell the two calls are one act.
+  { const p = town(); p.observe(THEFT(), { now: 5 }); const once = state(p).rel; p.react('ana', stealing, { now: 5 });
+    check(state(p).rel < once, 'no shared id: observe() then react() counts the act twice (two relationship changes): pass eventId, as below'); }
+  // (1) observe() first, then react() with observe's event id: nothing moves a second time.
+  { const p = town(), o = p.observe(THEFT('ev-theft'), { now: 5 }), after = state(p);
+    const ref = town(); ref.observe(THEFT('ev-theft'), { now: 5 });
+    p.drainEvents(); const r = p.react('ana', stealing, { now: 5, eventId: o.eventId, lines: 1 });
+    check(o.eventId === 'ev-theft' && r.duplicate === true && r.applied === false && r.reactedBy === 'observe' && r.reaction === o.witnesses[0].reaction.reaction && r.lines.length === 0, '(1) observe() then react(eventId): reported as a duplicate of the reaction observe() applied');
+    check(same(state(p), after) && same(state(p), state(ref)) && p.drainEvents().length === 0, '(1) the relationship, trust, feelings and memories are exactly as after observe() alone, and no npc_reaction event');
+    const auto = town(), oa = auto.observe(THEFT(), { now: 5 }), sa = state(auto);
+    check(auto.react('ana', stealing, { now: 5, eventId: oa.eventId }).duplicate === true && same(state(auto), sa), "(1) works with observe()'s own ids (e1, e2, ...) too"); }
+  // (2) react() first (for the spoken line), then observe() with the same id: beliefs and the intention, nothing felt twice.
+  { const p = town(), r = p.react('ana', stealing, { now: 5, eventId: 'ev-theft', lines: 1, force: true }), after = state(p);
+    const ref = town(); ref.react('ana', stealing, { now: 5, lines: 1, force: true });
+    const o = p.observe(THEFT('ev-theft'), { now: 5 }), w = o.witnesses[0];
+    check(r.applied === true && r.lines.length === 1 && same(after, state(ref)), '(2) react(eventId) first: a normal 2.1 reaction, with its line');
+    check(w.reactedBy === 'react' && same(w.felt, {}) && w.relationship === 0 && w.reaction.reaction === r.reaction, "(2) observe() after it: the witness is not moved again, and uses react()'s reaction");
+    const n = p.npcs.get('ana');
+    check(same({ ...state(p), mem: state(p).mem }, after) && n.beliefs.find({ subject: 'player', relation: 'stole_wallet', object: 'vic' }) && episodes(p, 'ana').length === 1, '(2) feelings and relationship as after react() alone; the episode and the belief are recorded');
+    check(w.considered && 'intention' in w, '(2) and it may still mean to do something about it (the action policy ran on that reaction)'); }
+  // (3) observe(react: false) records only what was seen: react(eventId) after it is the reaction, applied once.
+  { const p = town(); p.observe(THEFT('ev-theft'), { now: 5, react: false }); const before = state(p);
+    const r = p.react('ana', stealing, { now: 5, eventId: 'ev-theft' });
+    check(r.applied === true && !r.duplicate && state(p).rel < before.rel, '(3) observe(react: false), then react(eventId): applied (the NPC had not reacted yet)'); }
+  // (4) reactAll: the witnesses observe() already moved are skipped; someone who only heard of it reacts.
+  { const p = town(); p.registerNpc({ id: 'bob' }); const o = p.observe(THEFT('ev-theft'), { now: 5 });
+    const rs = p.reactAll(['ana', 'bob'], stealing, { now: 5, eventId: o.eventId });
+    check(rs[0].duplicate === true && rs[1].applied === true && !rs[1].duplicate, '(4) reactAll(eventId): ana (a witness who reacted) is skipped, bob reacts'); }
+  // (5) The note survives a save, and lasts a game day: a repeat a day later is a new act.
+  { const p = town(); p.react('ana', stealing, { now: 5, eventId: 'ev-theft' });
+    const q = town(); q.importState(JSON.parse(JSON.stringify(p.exportState()))); const before = state(q);
+    q.observe(THEFT('ev-theft'), { now: 6 });
+    check(JSON.stringify(p.exportState()).includes('"appraised"') && q.npcs.get('ana').appraised?.[0]?.[0] === 'ev-theft', '(5) the note is saved and loaded');
+    const q2 = town(); q2.importState(JSON.parse(JSON.stringify(p.exportState()))); q2.observe(THEFT('ev-theft'), { now: 6 });
+    check(same(state(q2).rel, before.rel), '(5) after a save and load, observe() still does not move the NPC again');
+    p.tick('ana', { now: 5 + 25 });
+    check(!JSON.stringify(p.exportState()).includes('"appraised"') && p.react('ana', stealing, { now: 30, eventId: 'ev-theft' }).applied === true, '(5) a day later the note is gone (not kept in the save) and the id is a new act');
+    check(!JSON.stringify((() => { const t = town(); t.react('ana', stealing, { now: 5 }); return t.exportState(); })()).includes('appraised'), '(5) react() without an eventId stores nothing new (2.1 saves unchanged)'); }
+  check(throwsMsg(() => town().react('ana', stealing, { now: 5, eventId: 42 }), /eventId must be a non-empty string/), 'a bad eventId is a clean error');
+  { const p = town(); p.observe({ id: 'ev-npc', facts: { actor: 'vic', act: 'stole_wallet', target: 'bob', tags: ['crime'], morality: -80, severity: 80 }, witnesses: [{ id: 'ana', sure: true }] }, { now: 5 });
+    check(!p.npcs.get('ana').appraised, "an NPC's act leaves no note (react() is only for the player's acts), so saves do not grow with them");
+    const bad = JSON.parse(JSON.stringify(p.exportNpc('ana'))); bad.appraised = [['ev-1', 'shout', 'outraged', 1, 1, 1, 1]];
+    check(throwsMsg(() => town().importNpc(bad), /appraised must be a list/), 'a damaged note in a save is a clean error'); }
+  // Through the bridge, as a server game would.
+  { const p = town(), b = createBridge(p); const o = b.handle({ method: 'observe', args: [THEFT('ev-b'), { now: 5 }] });
+    const r = b.handle({ method: 'react', args: ['ana', stealing, { now: 5, eventId: 'ev-b' }] });
+    check(o.ok && r.ok && r.result.duplicate === true, 'the bridge passes eventId through'); }
+}
+
 console.log(`\n${passed} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);
