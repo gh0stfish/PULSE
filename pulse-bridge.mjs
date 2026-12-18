@@ -17,6 +17,7 @@ export const BRIDGE_METHODS = Object.freeze([
   'topics', 'startConversation', 'currentConversation', 'getConversationView', 'chooseOption', 'endConversation',
   'updateEmotion', 'getEmotion', 'recordEvent', 'tick', 'tickAll',
   'pollInitiations', 'inspectInitiation', 'openInitiation', 'pendingInitiation',
+  'observe', 'inform', 'believe', 'beliefs', 'setPerson', 'people',
   'recall', 'facts', 'remember', 'memorySummary', 'explain',
   'exportNpc', 'importNpc', 'exportState', 'importState',
 ]);

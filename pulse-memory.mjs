@@ -6,7 +6,7 @@
 // SAVING: `memory.serialize()` returns plain JSON-safe data; `NpcMemory.restore(data)` rebuilds it.
 //
 // Public API summary (see API.md for full docs):
-//   new NpcMemory({ maxMemories })
+//   new NpcMemory({ maxMemories, maxEpisodes? })   (3.0: episodes from observe()/inform() have their own cap)
 //   add(spec)                          generic memory
 //   recordConversation / recordInteraction / recordGift / recordFavour / recordSharedExperience
 //   makePromise / keepPromise / breakPromise / sweepPromises
@@ -39,8 +39,44 @@ export const KINDS = {
   conflict:           { importance: 60, halfLife: 720,  valence: -60, label: 'a conflict' },
   apology:            { importance: 45, halfLife: 240,  valence: 25,  label: 'an apology' },
   reconciliation:     { importance: 65, halfLife: 720,  valence: 60,  label: 'a reconciliation' },
+  episode:            { importance: 30, halfLife: 336,  valence: 0,   label: 'something that happened' },   // 3.0: observe() / inform()
 };
 export const KIND_IDS = Object.keys(KINDS);
+
+// 3.0 episodes: kept under their own cap (spec: 200 episodes) so a busy world never pushes out 2.1 relationship memories,
+// and saved compactly: fields that equal the default, or that the episode's facts give again, are left out of the save.
+export const EPISODE_CAP = 200;
+export function episodeSummary(data = {}) {
+  const f = data.facts, t = data.fact;
+  if (f) return [f.actor, f.act, f.object, f.target && `-> ${f.target}`, f.place && `at ${f.place}`].filter(Boolean).join(' ');
+  if (t) { const what = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' '); return data.source === 'system' ? `known: ${what}` : `${data.from} said: ${what}`; }
+  return null;
+}
+const episodeSubject = (d) => d.facts?.actor ?? d.fact?.subject ?? 'world';
+const episodeTags = (d) => d.facts ? [...new Set([...(d.facts.tags ?? []), d.facts.act])] : [];
+const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+function compactEpisode(m) {
+  const d = m.data ?? {}, o = { id: m.id, kind: m.kind };
+  if (m.subject !== episodeSubject(d)) o.subject = m.subject;
+  if (m.summary !== (episodeSummary(d) ?? KINDS.episode.label)) o.summary = m.summary;
+  o.importance = m.importance;
+  if (m.valence !== KINDS.episode.valence) o.valence = m.valence;
+  if (!sameList(m.tags, episodeTags(d))) o.tags = m.tags;
+  if (m.topic != null) o.topic = m.topic;
+  o.data = d;
+  if (m.halfLife !== KINDS.episode.halfLife) o.halfLife = m.halfLife;
+  o.createdAt = m.createdAt;
+  if (m.touchedAt !== m.createdAt) o.touchedAt = m.touchedAt;
+  if (m.strength !== 100) o.strength = m.strength;
+  if (m.recalls) o.recalls = m.recalls;
+  return o;
+}
+function expandEpisode(o) {
+  const d = o.data ?? {};
+  return { id: o.id, kind: 'episode', subject: o.subject ?? episodeSubject(d), summary: o.summary ?? episodeSummary(d) ?? KINDS.episode.label,
+    importance: o.importance ?? KINDS.episode.importance, valence: o.valence ?? KINDS.episode.valence, tags: o.tags ?? episodeTags(d), topic: o.topic ?? null, data: d,
+    halfLife: o.halfLife ?? KINDS.episode.halfLife, createdAt: o.createdAt, touchedAt: o.touchedAt ?? o.createdAt, strength: o.strength ?? 100, recalls: o.recalls ?? 0 };
+}
 
 const importanceValue = (v, fallback) => typeof v === 'string' ? (IMPORTANCE[v] ?? fallback) : (typeof v === 'number' ? clamp(v) : fallback);
 
@@ -56,8 +92,9 @@ export function strengthAt(m, now) {
 }
 
 export class NpcMemory {
-  constructor({ maxMemories = 200 } = {}) {
-    this.maxMemories = maxMemories;
+  constructor({ maxMemories = 200, maxEpisodes = EPISODE_CAP } = {}) {
+    this.maxMemories = maxMemories;     // 2.1 memories (everything but episodes)
+    this.maxEpisodes = maxEpisodes;     // 3.0 episodes
     this._nextId = 1;
     this._list = [];          // memory records, insertion order
     this._facts = {};         // key -> { value, learnedAt, confidence }
@@ -86,7 +123,7 @@ export class NpcMemory {
       recalls: 0,
     };
     this._list.push(m);
-    if (this._list.length > this.maxMemories) this.prune(spec.now);
+    if (this._overCap()) this.prune(spec.now);
     return m;
   }
 
@@ -240,7 +277,7 @@ export class NpcMemory {
     for (const m of this._list) {
       if (m.subject !== 'player') continue;
       const s = strengthAt(m, now) / 100, w = s * (0.3 + m.importance / 100);
-      if (m.kind !== 'topic' && m.kind !== 'promise') { sNum += m.valence * w; sDen += w; }
+      if (m.kind !== 'topic' && m.kind !== 'promise' && m.kind !== 'episode') { sNum += m.valence * w; sDen += w; }   // sightings are not feelings
       switch (m.kind) {
         case 'promise_kept': if (m.data.by === 'player') { trust += m.importance * s * 0.4; kept++; } break;
         case 'promise_broken': if (m.data.by === 'player') { trust -= m.importance * s * (m.data.betrayal ? 2.2 : 1.1); broken++; if (m.data.betrayal) betrayals++; } break;
@@ -260,15 +297,23 @@ export class NpcMemory {
 
   // ---------- housekeeping ----------
   // Drops the least valuable memories until under capacity. Memories at importance >= 70 and unresolved conflicts/promises are kept unless nothing else is left.
+  // Episodes (3.0) and the other memories are pruned separately, each under its own cap, so neither crowds out the other.
   prune(now) {
     const protectedM = (m) => m.importance >= 70 || (m.kind === 'conflict' && !m.data.resolved) || (m.kind === 'promise' && m.data.status === 'open');
     const score = (m) => strengthAt(m, now) * (0.3 + m.importance / 100);
-    while (this._list.length > this.maxMemories) {
-      const pool = this._list.filter(m => !protectedM(m));
-      const victims = (pool.length ? pool : this._list).sort((a, b) => score(a) - score(b) || (a.id < b.id ? -1 : 1));
-      const v = victims[0];
-      this._list.splice(this._list.indexOf(v), 1);
+    for (const episodes of [false, true]) {
+      const mine = (m) => (m.kind === 'episode') === episodes, cap = episodes ? this.maxEpisodes : this.maxMemories;
+      let count = this._list.filter(mine).length;
+      while (count > cap) {
+        const all = this._list.filter(mine), pool = all.filter(m => !protectedM(m));
+        const victims = (pool.length ? pool : all).sort((a, b) => score(a) - score(b) || (a.id < b.id ? -1 : 1));
+        this._list.splice(this._list.indexOf(victims[0]), 1); count--;
+      }
     }
+  }
+  _overCap() {
+    let e = 0; for (const m of this._list) if (m.kind === 'episode') e++;
+    return this._list.length - e > this.maxMemories || e > this.maxEpisodes;
   }
   // Remove memories that have decayed to nothing and carry no floor. Call occasionally (e.g. once per game day).
   compact(now, threshold = 3) {
@@ -278,14 +323,16 @@ export class NpcMemory {
   }
 
   // ---------- persistence ----------
+  // 2.1 memories are saved as they are (a 2.1 save stays byte for byte the same); episodes in their compact form.
   serialize() {
-    return JSON.parse(JSON.stringify({ version: MEMORY_VERSION, maxMemories: this.maxMemories, nextId: this._nextId, memories: this._list, facts: this._facts }));
+    return JSON.parse(JSON.stringify({ version: MEMORY_VERSION, maxMemories: this.maxMemories, ...(this.maxEpisodes !== EPISODE_CAP ? { maxEpisodes: this.maxEpisodes } : {}),
+      nextId: this._nextId, memories: this._list.map(m => m.kind === 'episode' ? compactEpisode(m) : m), facts: this._facts }));
   }
   static restore(data) {
     if (!data || typeof data !== 'object') return new NpcMemory();
-    const mem = new NpcMemory({ maxMemories: data.maxMemories ?? 200 });
+    const mem = new NpcMemory({ maxMemories: data.maxMemories ?? 200, maxEpisodes: data.maxEpisodes ?? EPISODE_CAP });
     mem._nextId = data.nextId ?? 1;
-    mem._list = JSON.parse(JSON.stringify(data.memories ?? []));
+    mem._list = JSON.parse(JSON.stringify(data.memories ?? [])).map(m => m?.kind === 'episode' ? expandEpisode(m) : m);
     mem._facts = JSON.parse(JSON.stringify(data.facts ?? {}));
     return mem;
   }
