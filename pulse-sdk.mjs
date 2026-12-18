@@ -12,7 +12,7 @@
 // everything not yet collected. All time is the host's `now` (game hours). All randomness is seeded. Every return value is plain,
 // JSON-safe data, so the same API works over the JSON bridge (pulse-bridge.mjs) from any engine.
 
-import { generateProfile, migrateProfile, validateLibrary, playerOptions, renderPlayerOption } from './pulse-engine.mjs';
+import { generateProfile, migrateProfile, validateLibrary, playerOptions, renderPlayerOption, makeRng } from './pulse-engine.mjs';
 import { createNpcState, serializeNpc, restoreNpc, STATE_VERSION } from './pulse-state.mjs';
 import { EMOTIONS, stimulate, emotionValues, describe, moodOf, absence } from './pulse-emotions.mjs';
 import { ConversationManager, buildThreadLibrary, validateThreads } from './pulse-conversation-manager.mjs';
@@ -27,6 +27,8 @@ import { observeEvent, informNpc, ensureBeliefState, viewBelief } from './pulse-
 import { normTriple, clashes } from './pulse-beliefs.mjs';
 import { normPerson } from './pulse-state.mjs';
 import { defineWorld, DEFAULT_WORLD, checkAction, fallbackAction, maskActions, checkLine, gateLine, describeWorld, excludedByRules } from './pulse-world.mjs';
+import { INTENTION_ACTIONS, INTENTION_LIMITS, priorScores, softmaxPick, temperatureOf, listenersOf, makeIntention, addIntention, activeIntentions,
+  isActive, endIntention, forgets, viewIntention } from './pulse-intentions.mjs';
 
 export const PULSE_VERSION = '2.1.0';
 const SOCIAL_INTENTS = ['greet', 'check_in', 'compliment', 'tease', 'ask_advice'];
@@ -115,7 +117,7 @@ export class Pulse {
   npcIds() { return [...this.npcs.keys()]; }
   _npc(id) { const n = this.npcs.get(id); if (!n) throw new Error(`Unknown NPC ${id}`); return n; }
   // Read-only snapshot (a copy): profile, relationship, flags... Memories are available through recall().
-  getNpc(id) { const n = this._npc(id); const { memory, beliefs, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length, ...(beliefs ? { beliefCount: n.beliefs.size } : {}) }; }
+  getNpc(id) { const n = this._npc(id); const { memory, beliefs, intentions, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length, ...(beliefs ? { beliefCount: n.beliefs.size } : {}), ...(intentions ? { activeIntentions: activeIntentions(n).length } : {}) }; }
   // Host-owned values: set the relationship the way your game tracks it (PULSE then builds on it).
   setRelationship(id, value, trust) { const n = this._npc(id); n.relationship.value = Math.max(0, Math.min(100, value)); if (trust != null) n.relationship.trust = Math.max(0, Math.min(100, trust)); return { ...n.relationship }; }
   setCircumstances(id, flags) { const c = this._npc(id).circumstances; for (const [k, v] of Object.entries(flags)) { if (v === false || v == null) delete c[k]; else c[k] = v; } return { ...c }; }
@@ -245,9 +247,96 @@ export class Pulse {
       out.brokenPromises.push(m.id); this._emit([{ type: 'promise_expired', npcId: id, at: env.now, promiseId: m.data.promiseId }]);
       if (m.data.by === 'player') { shiftRelationship(npc, -m.importance / 18); feel(npc, 'promise_broken', m.importance * 0.6, env.now); }
     }
+    if (npc.intentions) out.intentions = this._tickIntentions(npc, env, opts);   // 3.0: only NPCs that have intentions; 2.1 results are unchanged
     return out;
   }
   tickAll(opts) { return Object.fromEntries(this.npcIds().map(id => [id, this.tick(id, opts)])); }
+
+  // Due intentions become `npc_action` host events, checked against the rules once more. opts.nearby (optional): { npcId: [ids] } or
+  // (npcId) => [ids], who is around each NPC; given, an intention aimed at someone waits (until its deadline) for them to be around.
+  // At most 3 NPC-to-NPC tells (tell, warn) go out per tick, across all NPCs; the rest wait for the next tick.
+  _tickIntentions(npc, env, opts = {}) {
+    const st = npc.intentions, now = env.now, hpd = this.clock.hoursPerDay, out = { emitted: [], waiting: [], expired: [], blocked: [], dropped: [] };
+    if (!this._tells || this._tells.at !== now) this._tells = { at: now, used: 0 };
+    const near = typeof opts.nearby === 'function' ? opts.nearby(npc.id) : opts.nearby?.[npc.id];
+    if (near != null && !Array.isArray(near)) throw new Error('tick: nearby must map each NPC id to a list of ids (or be a function returning one)');
+    const order = st.list.filter(isActive).sort((a, b) => a.dueAt - b.dueAt || b.strength - a.strength || +a.id.slice(1) - +b.id.slice(1));
+    for (const it of order) {
+      // An intention no tick saw while it was due was missed only because nobody ticked (a far NPC ticked rarely): it catches up, late.
+      // One that was due and kept waiting (target away, gossip budget) past its deadline has had its chance.
+      const late = now > it.deadline && it.status === 'pending';
+      if (now > it.deadline && !late) {
+        // A grudge holder keeps a hostile goal alive past its deadline (once), a little weaker.
+        if (INTENTION_ACTIONS[it.action].negative && it.persistence >= 0.8 && (it.renewals ?? 0) < INTENTION_LIMITS.renewals) {
+          it.renewals = (it.renewals ?? 0) + 1; it.strength = Math.round(it.strength * 70) / 100;
+          it.deadline = Math.round((now + INTENTION_ACTIONS[it.action].window * hpd * it.persistence) * 100) / 100;
+        } else { endIntention(st, it, 'expired', now, 'deadline'); out.expired.push(it.id); continue; }
+      }
+      if (now < it.dueAt) continue;
+      if (it.status === 'pending') {
+        it.status = 'due';
+        if (forgets(npc, it, this.seed)) { endIntention(st, it, 'dropped', now, 'forgot'); out.dropped.push({ id: it.id, reason: 'forgot' }); continue; }
+      }
+      if (it.fact && !it.scripted) {   // the NPC only passes on what it still believes
+        const b = npc.beliefs?.find(it.fact);
+        if (!b || b.confidence < 0.3) { endIntention(st, it, 'dropped', now, 'no_longer_believes'); out.dropped.push({ id: it.id, reason: 'no_longer_believes' }); continue; }
+      }
+      const aim = it.to ?? it.target, c = this._intentionAllowed(npc, it.action, aim, it.fact);
+      if (!c.ok) { endIntention(st, it, 'blocked', now, c.rule); out.blocked.push({ id: it.id, action: it.action, rule: c.rule, reason: c.reason }); continue; }
+      if (it.to && !this.npcs.has(it.to)) { endIntention(st, it, 'dropped', now, 'listener_gone'); out.dropped.push({ id: it.id, reason: 'listener_gone' }); continue; }
+      if (near && aim != null && !near.includes(aim)) { out.waiting.push({ id: it.id, reason: 'not_nearby' }); continue; }
+      const tells = !!INTENTION_ACTIONS[it.action].to;
+      if (tells && this._tells.used >= 3) { out.waiting.push({ id: it.id, reason: 'gossip_budget' }); continue; }
+      if (tells) this._tells.used++;
+      const ev = { type: 'npc_action', npcId: npc.id, at: now, action: it.action, intentionId: it.id, strength: it.strength,
+        ...(it.to != null ? { to: it.to } : {}), ...(it.target != null ? { target: it.target } : {}), ...(it.fact ? { fact: { ...it.fact } } : {}),
+        ...(it.about != null ? { about: it.about } : {}), ...(it.durationHours != null ? { durationHours: it.durationHours } : {}), ...(it.eventId ? { eventId: it.eventId } : {}),
+        ...(late ? { late: true, dueAt: it.dueAt } : {}) };
+      this._emit([ev]); endIntention(st, it, 'done', now); out.emitted.push(json(ev));
+    }
+    return out;
+  }
+  // The rules for one intention: the action toward its target or listener, and for a tell or warn, the fact itself (forbidFacts,
+  // the teller's secrets, canLie).
+  _intentionAllowed(npc, action, aim, fact) {
+    let c = checkAction(this._world, action, { target: aim ?? null });
+    if (c.ok && fact) c = checkLine(this._world, { facts: [fact] });
+    if (c.ok && fact) c = this._speakerFacts(npc, [fact]);
+    return c;
+  }
+
+  // ---------- 16. intentions (PULSE 3.0) ----------
+  // An NPC's intentions. opts: { status? ('active' (default) | 'all' | one status: pending, due, done, expired, blocked, dropped, cancelled) }
+  intentions(id, opts = {}) {
+    const npc = this._npc(id), list = npc.intentions?.list ?? [], s = opts.status ?? 'active';
+    return json(list.filter(i => s === 'all' || (s === 'active' ? isActive(i) : i.status === s)).map(viewIntention));
+  }
+  // A scripted intention (the game decides an NPC means to do something). spec: { action, target?, to?, fact?, about?, strength? (0-1, default 0.7),
+  //   delay? (hours, default by temperament), window? (days) }. The rules are checked first: refused -> { ok: false, rule, reason }.
+  intend(id, spec, opts) {
+    const npc = this._npc(id), env = this._env(opts);
+    if (!spec || typeof spec !== 'object') throw new Error('intend: expected { action, target?, to?, fact?, ... }');
+    for (const k of Object.keys(spec)) if (!['action', 'target', 'to', 'fact', 'about', 'strength', 'delay', 'window'].includes(k)) throw new Error(`intend: unknown field "${k}"`);
+    const def = INTENTION_ACTIONS[spec.action];
+    if (!def) throw new Error(`intend: "${spec.action}" is not an action an intention can hold (known: ${Object.keys(INTENTION_ACTIONS).join(', ')})`);
+    if (def.to && (typeof spec.to !== 'string' || !this.npcs.has(spec.to) || spec.to === id)) throw new Error(`intend: ${spec.action} needs \`to\`, another NPC who hears it`);
+    if (spec.action === 'tell' && !spec.fact) throw new Error('intend: tell needs a `fact` { subject, relation, object? }');
+    if (spec.strength != null && !(spec.strength > 0 && spec.strength <= 1)) throw new Error('intend: strength must be above 0, up to 1');
+    for (const k of ['delay', 'window']) if (spec[k] != null && !(typeof spec[k] === 'number' && spec[k] >= 0)) throw new Error(`intend: ${k} must be 0 or more`);
+    const fact = spec.fact ? (({ subject, relation, object, negated }) => ({ subject, relation, ...(object != null ? { object } : {}), ...(negated ? { negated: true } : {}) }))(normTriple(spec.fact)) : null;
+    const c = this._intentionAllowed(npc, spec.action, spec.to ?? spec.target, fact);
+    if (!c.ok) return { ok: false, npcId: id, action: spec.action, rule: c.rule, reason: c.reason };
+    const it = makeIntention(npc, { action: spec.action, target: spec.target ?? null, to: spec.to ?? null, fact, about: spec.about ?? null, strength: spec.strength ?? 0.7,
+      delay: spec.delay, window: spec.window, scripted: true }, { now: env.now, hoursPerDay: this.clock.hoursPerDay });
+    const r = addIntention(npc, it);
+    return json({ ok: true, change: r.change, ...(r.replaced ? { replaced: r.replaced } : {}), intention: r.intention && viewIntention(r.intention) });
+  }
+  cancelIntention(id, intentionId, opts) {
+    const npc = this._npc(id), env = this._env(opts), it = npc.intentions?.list.find(i => i.id === intentionId);
+    if (!it) throw new Error(`cancelIntention: NPC ${id} has no intention ${intentionId}`);
+    if (!isActive(it)) return { ok: false, reason: `already ${it.status}` };
+    endIntention(npc.intentions, it, 'cancelled', env.now, opts.reason ?? 'host'); return { ok: true, intention: viewIntention(it) };
+  }
 
   // ---------- 7. initiation ----------
   // opts: { now, slot?, hourOfDay?, availability?, elapsedHours?, recentMessages? }. Returns [{ npcId, threadId, kind, slot, preview: {text,tone}, reasons, ... }]
@@ -276,9 +365,13 @@ export class Pulse {
   // Something happened in the game. event: { text?, facts?: { actor, act, target?, object?, place?, tags?, salience?, importance? },
   //   witnesses: [npcId | { id, distance?, sure?, strength? }] }. opts: { now }. Each witness may notice it, remembers it and updates beliefs.
   //   event.id (optional, your own id for the event): sending the same event again does not teach anyone twice.
+  //   opts.react (default true): each witness who noticed then feels, reacts (2.1 scoring) and may form an intention (3.0 step 3);
+  //   react: false only perceives, remembers and believes.
   observe(event, opts) {
     const env = this._env(opts), id = eventIdOf(event?.id, 'observe');
-    const r = observeEvent(event, { now: env.now, seed: this.seed, world: this._world, eventId: id ?? 'e' + (this.eventSeq + 1), npcs: this.npcs });
+    if (opts.react != null && typeof opts.react !== 'boolean') throw new Error('observe: react must be true or false');
+    const r = observeEvent(event, { now: env.now, seed: this.seed, world: this._world, eventId: id ?? 'e' + (this.eventSeq + 1), npcs: this.npcs,
+      appraise: opts.react === false ? null : (npc, info) => this._appraise(npc, info, env) });
     if (!id) this.eventSeq++; return json(r);
   }
   // Someone tells an NPC something. fact: { from (NPC id or 'player'), subject, relation, object?, negated?, tags?, strength?, source? }
@@ -306,6 +399,60 @@ export class Pulse {
     }
     const r = informNpc(npc, fact == null || typeof fact !== 'object' ? fact : rest, { now: env.now, world: this._world, eventId: eventId ?? 'e' + (this.eventSeq + 1), origins });
     if (!eventId) this.eventSeq++; return json({ ok: true, ...r });
+  }
+  // Steps 5-7 for one witness: emotion (2.1 appraisal, scaled by surprise), reaction (2.1 scoring), intention (the action policy).
+  _appraise(npc, { facts, took, eventId, witnesses }, env) {
+    if (facts.actor === npc.id) return null;   // its own act: nothing to react to
+    const base = this.content.actions[facts.act], morality = facts.morality ?? base?.morality ?? 0, actor = facts.actor;
+    const action = { type: facts.act, tags: facts.tags, ...(facts.morality != null ? { morality: facts.morality } : {}), ...(facts.severity != null ? { severity: facts.severity } : {}),
+      ...(facts.target && morality < 0 ? { victim: facts.target } : {}), ...(facts.target && morality > 0 ? { beneficiary: facts.target } : {}) };
+    const feelsFor = (who) => who === 'player' ? (npc.relationship.value - 50) * 2 : npc.people?.[who] ? ((npc.people[who].closeness ?? 50) - 50) * 2 : null;
+    const context = {}; if (facts.target && facts.target !== npc.id && morality < 0 && feelsFor(facts.target) != null) context.victimRelation = feelsFor(facts.target);
+    const about = actor === 'player' ? undefined : { relationship: npc.people?.[actor]?.closeness ?? 50 };
+    const r = evaluateReaction(npc, action, { now: env.now, lines: 0, nonce: eventId, context, about }, { content: this.content, seed: this.seed });
+    const scale = 1 + 0.5 * Math.min(1, took.surprise ?? 0);
+    const fx = applyReaction(npc, r, env.now, { emotionScale: scale, emotionsOnly: actor !== 'player' });
+    const behaviour = fallbackAction(this._world, r.behaviour, { target: actor });   // rules beat everything, the at-once behaviour too
+    const intent = this._intend(npc, r, { facts, took, eventId, witnesses, env });
+    return { reaction: { reaction: r.reaction, stance: r.stance, intensity: r.intensity, behaviour, ...(behaviour !== r.behaviour ? { wanted: r.behaviour } : {}) },
+      felt: fx.emotionChanges, ...(actor === 'player' ? { relationship: Math.round(fx.relationshipDelta * 10) / 10 } : {}), ...intent };
+  }
+  // Step 7, the action policy (build step 3: priors only). The rules mask what may be scored at all; ignore (no intention) is always an option.
+  _intend(npc, r, { facts, took, eventId, witnesses, env }) {
+    const actor = facts.actor;
+    // What it could pass on: a fact it saw for itself and now believes (not worked out, not a secret, nothing the rules forbid it to say).
+    // The most telling one first: a specific rule's fact (owns an expensive car) before the plain act, and where it happened last.
+    const rank = (b) => b.rule === 'event_place' ? 2 : b.rule === 'event_act' ? 1 : 0;
+    const fact = (took.beliefs ?? []).filter(b => (b.change === 'new' || b.change === 'stronger') && b.source !== 'inferred' && !b.secret && !b.isLie)
+      .map((b, k) => [b, k]).sort((x, y) => rank(x[0]) - rank(y[0]) || x[1] - y[1]).map(([b]) => b)
+      .map(b => ({ subject: b.subject, relation: b.relation, ...(b.object != null ? { object: b.object } : {}), ...(b.negated ? { negated: true } : {}) }))
+      .find(f => checkLine(this._world, { facts: [f] }).ok && this._speakerFacts(npc, [f]).ok) ?? null;
+    const news = fact ? (took.beliefs.find(b => b.subject === fact.subject && b.relation === fact.relation && (b.object ?? undefined) === fact.object)?.change === 'new' ? 1 : 0.5) : 0;
+    const isNpc = (id) => this.npcs.has(id), exclude = [actor, ...witnesses];
+    const listeners = fact ? listenersOf(npc, { exclude, isNpc }).filter(t => checkAction(this._world, 'tell', { target: t }).ok) : [];
+    const negative = ['disapprove', 'fearful', 'outraged', 'hurt'].includes(r.reaction);
+    const warnees = fact && negative ? listenersOf(npc, { exclude: [...exclude, facts.target].filter(Boolean), isNpc, warn: true }).filter(t => checkAction(this._world, 'warn', { target: t }).ok) : [];
+    const vals = emotionValues(npc.emotions, npc.profile, env.now);
+    const scores = priorScores(npc, { reaction: r.reaction, intensity: r.intensity, severity: r.severity, vals, beliefs: npc.beliefs, about: actor, listeners, warnees, news });
+    const aimOf = (a) => a === 'tell' ? listeners[0] : a === 'warn' ? warnees[0] : actor;
+    const blocked = [];
+    for (const a of Object.keys(scores)) {
+      if (a === 'ignore') continue;
+      const c = checkAction(this._world, a, { target: aimOf(a) });
+      if (!c.ok) { blocked.push({ action: a, rule: c.rule }); delete scores[a]; }
+    }
+    const T = temperatureOf(npc), pick = softmaxPick(scores, T, makeRng(`intend|${this.seed}|${npc.id}|${eventId}`));
+    const considered = { T, scores, p: pick.p, ...(blocked.length ? { blocked } : {}) };
+    if (!pick.action || pick.action === 'ignore') return { intention: null, considered };
+    const a = pick.action, def = INTENTION_ACTIONS[a];
+    // How much it matters to the NPC: the stronger of its feeling and the event's importance to it, and how clearly it chose.
+    const weight = Math.max(r.intensity, npc.memory.get?.(took.memoryId)?.importance ?? 0) / 100;
+    const strength = Math.max(0.05, Math.min(1, 0.2 + 0.45 * weight + 0.3 * (pick.p[a] ?? 0)));
+    const it = makeIntention(npc, { action: a, target: def.to ? null : actor, to: def.to ? aimOf(a) : null, fact: def.to || a === 'report' ? fact : null, about: actor, eventId, strength,
+      why: { reaction: r.reaction, stance: r.stance, intensity: r.intensity, T, p: pick.p } }, { now: env.now, hoursPerDay: this.clock.hoursPerDay });
+    const added = addIntention(npc, it);
+    return { intention: added.intention ? { ...viewIntention(added.intention), change: added.change, ...(added.replaced ? { replaced: added.replaced } : {}) } : null,
+      ...(added.change === 'not_taken' ? { notTaken: a } : {}), considered };
   }
   // Put a belief in directly: backstory, a story fact (locked), or a cover story (isLie). spec: { subject, relation, object?, negated?,
   //   confidence? (0-1, default 1), locked?, isLie?, secret?, tags? }. A locked fact cannot be unlocked or contradicted here: give a

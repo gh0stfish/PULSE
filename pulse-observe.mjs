@@ -28,14 +28,18 @@ const str = (v, what, required = false) => {
 export function normFacts(facts) {
   if (facts == null) return null;
   if (!isObj(facts)) throw new Error('observe: facts must be an object { actor, act, target?, object?, place?, tags? }');
-  const known = ['actor', 'act', 'target', 'object', 'place', 'tags', 'salience', 'importance'];
+  const known = ['actor', 'act', 'target', 'object', 'place', 'tags', 'salience', 'importance', 'morality', 'severity'];
   for (const k of Object.keys(facts)) if (!known.includes(k)) throw new Error(`observe: unknown fact "${k}" (known: ${known.join(', ')})`);
   const tags = facts.tags == null ? [] : Array.isArray(facts.tags) ? facts.tags : [facts.tags];
   if (tags.some(t => typeof t !== 'string')) throw new Error('observe: facts.tags must be a list of strings');
   for (const k of ['salience']) if (facts[k] != null && !(facts[k] >= 0 && facts[k] <= 1)) throw new Error(`observe: facts.${k} must be 0-1`);
   if (facts.importance != null && !(facts.importance >= 0 && facts.importance <= 100)) throw new Error('observe: facts.importance must be 0-100');
+  // morality (-100..100, how people generally see the act) and severity (0-100) feed the 2.1 reaction scoring, as in react().
+  if (facts.morality != null && !(typeof facts.morality === 'number' && facts.morality >= -100 && facts.morality <= 100)) throw new Error('observe: facts.morality must be -100..100');
+  if (facts.severity != null && !(typeof facts.severity === 'number' && facts.severity >= 0 && facts.severity <= 100)) throw new Error('observe: facts.severity must be 0-100');
   return { actor: str(facts.actor, 'actor', true), act: str(facts.act, 'act', true), target: str(facts.target, 'target'), object: str(facts.object, 'object'),
-    place: str(facts.place, 'place'), tags: [...new Set(tags)], salience: facts.salience ?? null, importance: facts.importance ?? null };
+    place: str(facts.place, 'place'), tags: [...new Set(tags)], salience: facts.salience ?? null, importance: facts.importance ?? null,
+    morality: facts.morality ?? null, severity: facts.severity ?? null };
 }
 export function normWitness(w) {
   if (typeof w === 'string') return { id: w, distance: null, sure: false, strength: 1 };
@@ -128,7 +132,7 @@ export function mergeWitnesses(list) {
 }
 const hasEpisode = (npc, eventId) => npc.memory.all().some(m => m.kind === 'episode' && m.data?.eventId === eventId);
 
-// event: { id?, text?, facts?, witnesses: [id | { id, distance?, sure?, strength? }] }. env: { now, seed, world, eventId, npcs: Map, ownId? }
+// event: { id?, text?, facts?, witnesses: [id | { id, distance?, sure?, strength? }] }. env: { now, seed, world, eventId, npcs: Map, appraise? }
 export function observeEvent(event, env) {
   if (!isObj(event)) throw new Error('observe: expected { text?, facts?, witnesses }');
   for (const k of Object.keys(event)) if (!['id', 'text', 'facts', 'witnesses'].includes(k)) throw new Error(`observe: unknown field "${k}" (known: id, text, facts, witnesses)`);
@@ -148,7 +152,9 @@ export function observeEvent(event, env) {
     if (!noticed) { out.witnesses.push({ npcId: w.id, noticed: false, chance: Math.round(chance * 100) / 100 }); continue; }
     const r = takeIn(npc, { facts, triples, text: event.text, source: 'saw', weight: SOURCES.saw, strength: w.strength, eventId: env.eventId,
       importance: episodeImportance(npc, facts), summary: event.text ?? summaryOf(facts) }, env);
-    out.witnesses.push({ npcId: w.id, noticed: true, chance: Math.round(chance * 100) / 100, source: 'saw', ...r });
+    // Steps 5-7 (3.0 build step 3): the SDK's appraisal hook feels, reacts and forms an intention, under the world's rules.
+    const after = env.appraise && facts ? env.appraise(npc, { facts, took: r, eventId: env.eventId, witnesses: witnesses.map(x => x.id) }) : null;
+    out.witnesses.push({ npcId: w.id, noticed: true, chance: Math.round(chance * 100) / 100, source: 'saw', ...r, ...(after ?? {}) });
   }
   return out;
 }

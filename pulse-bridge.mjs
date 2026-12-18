@@ -18,6 +18,7 @@ export const BRIDGE_METHODS = Object.freeze([
   'updateEmotion', 'getEmotion', 'recordEvent', 'tick', 'tickAll',
   'pollInitiations', 'inspectInitiation', 'openInitiation', 'pendingInitiation',
   'observe', 'inform', 'believe', 'beliefs', 'setPerson', 'people',
+  'intentions', 'intend', 'cancelIntention',
   'recall', 'facts', 'remember', 'memorySummary', 'explain',
   'exportNpc', 'importNpc', 'exportState', 'importState',
 ]);

@@ -10,6 +10,7 @@ import { NpcMemory } from './pulse-memory.mjs';
 import { createEmotionState, EMOTIONS } from './pulse-emotions.mjs';
 import { BASE_CONTENT } from './pulse-content.mjs';
 import { BeliefStore } from './pulse-beliefs.mjs';
+import { serializeIntentions, restoreIntentions } from './pulse-intentions.mjs';
 
 // People this NPC knows (3.0): { otherId: { trust 0-100, closeness 0-100, tie } }. Validated here so saves and specs share one rule.
 export function normPerson(p, where = 'person') {
@@ -63,6 +64,7 @@ export function serializeNpc(npc) {
     // 3.0 parts appear only once used, so a 2.1 save stays byte for byte the same.
     ...(npc.beliefs?.size || npc.beliefs?._next > 1 ? { beliefs: npc.beliefs.serialize() } : {}),
     ...(npc.people && Object.keys(npc.people).length ? { people: npc.people } : {}),
+    ...(npc.intentions?.list.length ? { intentions: serializeIntentions(npc.intentions) } : {}),
   });
 }
 
@@ -88,6 +90,7 @@ export function restoreNpc(data, { now = 0, content = BASE_CONTENT } = {}) {
   npc.circumstances = clone(data.circumstances) ?? {};
   npc.attitudes = clone(data.attitudes) ?? {};
   if (data.beliefs) npc.beliefs = BeliefStore.restore(data.beliefs);
+  if (data.intentions) npc.intentions = restoreIntentions(data.intentions, `NPC ${npc.id}: intentions`);
   if (data.people) npc.people = Object.fromEntries(Object.entries(data.people).map(([o, p]) => [o, normPerson(p, `NPC ${npc.id}: people.${o}`)]));
   return npc;
 }

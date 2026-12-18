@@ -18,7 +18,8 @@
 //   { now, lines?: 0-5 (default 1), witnessed?: true (false = heard about it), apply?: true (false = preview, nothing changes),
 //     context?: { crowd?: -100..100 (how the community sees the player), selfStanding?: -100..100 (how the community sees THIS NPC),
 //                 victimRelation?: -100..100 (how this NPC feels about the victim), danger?: 0-100 },
-//     playerName?, victimName?, force?: true (always speak if lines > 0) }
+//     playerName?, victimName?, force?: true (always speak if lines > 0),
+//     about?: { relationship?, sentiment?, grievance? } (3.0: the act was someone else's, not the player's; how this NPC feels about them) }
 //
 // evaluateReaction() is pure (reads the NPC); applyReaction() in pulse-effects.mjs makes the reaction stick (memory, emotion, relationship).
 
@@ -75,8 +76,10 @@ export function evaluateReaction(npc, action, opts = {}, { content = BASE_CONTEN
   if (self) score += add('personal', a.morality < 0 ? -(35 + 55 * sev) : (25 + 40 * sev));
   else if (benefits) score += add('personal', 20 + 35 * sev);
   else if (typeof ctx.victimRelation === 'number' && a.morality < 0) score += add('victim', -ctx.victimRelation * 0.35 * (0.5 + sev));
-  score += add('relationship', (g.relationship - 50) * 0.3);
-  score += add('history', g.mem.sentiment * 0.08 - g.mem.grievance * 0.1);
+  // opts.about (3.0): the actor is not the player, so the NPC's feelings toward that person stand in for its view of the player.
+  const ab = opts.about;
+  score += add('relationship', ((ab ? ab.relationship ?? 50 : g.relationship) - 50) * 0.3);
+  score += add('history', ab ? (ab.sentiment ?? 0) * 0.08 - (ab.grievance ?? 0) * 0.1 : g.mem.sentiment * 0.08 - g.mem.grievance * 0.1);
   const conf = conformity(npc);
   if (typeof ctx.crowd === 'number') score += add('crowd', ctx.crowd * 0.3 * conf);
   if (a.morality < 0 && typeof ctx.selfStanding === 'number' && typeof ctx.crowd === 'number' && ctx.selfStanding < -15 && ctx.crowd < ctx.selfStanding) {   // a misdeed by someone hated even more

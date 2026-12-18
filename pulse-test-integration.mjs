@@ -19,6 +19,7 @@ const MURDER = { id: 'ev-murder', text: 'Bob strikes Mara down behind the inn', 
 const said = (subject, relation, object, negated = false) => ({ subject, relation, object, ...(negated ? { negated } : {}) });
 const episodes = (p, id) => p.recall(id, { now: 0, kinds: ['episode'], subject: null, minStrength: 0, limit: 1e4 });
 const belief = (p, id, s, r, o, q = {}) => p.beliefs(id, { subject: s, relation: r, object: o, ...q })[0] ?? null;
+const first = (n, f) => { for (let i = 0; i < n; i++) { const r = f(i); if (r) return r; } return null; };
 const town = (world, seed = 'town') => {
   const p = new Pulse({ seed, world });
   p.registerNpc({ id: 'rose', personality: { sociability: 70, empathy: 50 } });
@@ -217,7 +218,7 @@ section('I9. A restricted world cannot be talked around');
   const i = p.interact('rose', 'greet', { now: 4 });
   check(i.text === '...' || !/\byou\b/i.test(i.text), 'interact lines too');
   const o = p.observe({ facts: { actor: 'player', act: 'steal', object: 'wallet', tags: ['theft'] }, witnesses: ['rose'] }, { now: 5 });
-  check(!('lines' in o.witnesses[0]) && !('text' in o.witnesses[0]) && p.drainEvents().every(e => e.type !== 'npc_reaction'), 'observe() says nothing and does nothing on its own (no lines, no reactions): it cannot leak around the rules');
+  check(!('lines' in o.witnesses[0]) && !('text' in o.witnesses[0]) && p.drainEvents().every(e => e.type !== 'npc_reaction'), 'observe() says nothing and emits nothing on its own (no lines, no npc_reaction events): it cannot leak around the rules');
   const b = createBridge(p);
   check(b.handle({ method: 'checkLine', args: [{ text: 'I saw you.' }, { speaker: 'rose' }] }).result.rule === 'forbidWords', 'bridge checkLine takes the speaker option');
   check(b.handle({ method: 'setWorld', args: [{ rules: { canLie: 'yes' } }] }).ok === false && p.getWorld().rules.canStartConversations === false, 'a bad card over the bridge is refused and the rules stay');
@@ -229,10 +230,16 @@ section('I10. Old saves keep working');
   check(same(p.importState(fixture), ['ava', 'ben']), 'a save made by PULSE 2.1 loads');
   check(same(p.exportState(), fixture), 'and saves again byte for byte the same (no 3.0 fields appear until 3.0 is used)');
   check(p.getWorld().rules.canStartConversations === true && p.beliefs('ava').length === 0 && !('beliefCount' in p.getNpc('ava')), 'it runs in the default world with no beliefs');
-  p.observe({ facts: { actor: 'player', act: 'help', target: 'ben', tags: ['kindness'] }, witnesses: ['ava', 'ben'] }, { now: 40 });
+  p.observe({ facts: { actor: 'player', act: 'help', target: 'ben', tags: ['kindness'] }, witnesses: ['ava', 'ben'] }, { now: 40, react: false });
   const after = p.exportState();
   check(after.npcs.every(n => n.beliefs) && after.eventSeq === 1 && after.npcs[0].memory.memories.length > fixture.npcs[0].memory.memories.length, '3.0 features work on the old NPCs');
   check(after.npcs.every((n, k) => same(n.profile, fixture.npcs[k].profile) && same(n.relationship, fixture.npcs[k].relationship)), 'their 2.1 state is untouched');
+  // Step 3: by default a witness also reacts, and the player's act moves the relationship exactly as react() would for that NPC.
+  const qa = new Pulse({ seed: 'anything' }), qb = new Pulse({ seed: 'anything' }); qa.importState(fixture); qb.importState(fixture);
+  const seen = qa.observe({ id: 'ev-help', facts: { actor: 'player', act: 'help', target: 'ben', tags: ['kindness'] }, witnesses: ['ava'] }, { now: 40 }).witnesses[0];
+  const direct = qb.react('ava', { type: 'help', tags: ['kindness'] }, { now: 40, lines: 0, nonce: 'ev-help' });
+  check(seen.reaction.reaction === direct.reaction && seen.reaction.stance === direct.stance && same(qa.getNpc('ava').relationship, qb.getNpc('ava').relationship) && same(qa.getNpc('ava').profile, fixture.npcs[0].profile),
+    'with reactions on, the relationship moves as react() moves it, and the profile stays untouched');
   const q = new Pulse({ seed: 'x' }); q.importState(after);
   check(same(q.exportState(), after), 'the upgraded save round-trips');
   const one = new Pulse({ seed: 'x' }); one.importNpc(fixture.npcs[1]);
@@ -369,6 +376,55 @@ section('I15. Performance and save size (budgets, not micro-benchmarks)');
   check(observeMs < 4000, 'observe stays well inside budget (6,000 witness-events in under 4 s)');
   check(saveMs < 2000, 'save and load of 100 NPCs in under 2 s');
   check(same(q.exportState(), s), 'the big save round-trips');
+}
+
+section('I16. Step 3 with steps 1 and 2: intentions obey the rules and the beliefs');
+{ const CARX = { facts: { actor: 'player', act: 'arrive', object: 'car', place: 'park', tags: ['vehicle', 'expensive'], morality: 30 }, witnesses: [{ id: 'rose', sure: true }] };
+  const mk = (seed, world = {}, rose = {}) => { const p = new Pulse({ seed, world });
+    p.registerNpc({ id: 'rose', personality: { sociability: 90, impulsiveness: 30, empathy: 40 }, traits: ['talkative'], people: { bisi: { closeness: 80, tie: 'friend' } }, ...rose });
+    p.registerNpc({ id: 'bisi' }); return p; };
+  const tells = (p) => p.intentions('rose', { status: 'all' }).filter(i => i.action === 'tell');
+  const ownsCar = (i) => i.fact?.relation === 'owns' && i.fact?.object === 'car';
+  // A locked story fact holds: the sighting is discounted, so the NPC has nothing new to pass on about it.
+  let held = 0, toldAgainst = 0;
+  for (let k = 0; k < 40; k++) { const p = mk('lk' + k, {}, { beliefs: [{ subject: 'player', relation: 'owns', object: 'car', negated: true, locked: true }] });
+    const w = p.observe(CARX, { now: 1 }).witnesses[0]; if (w.contradictions.some(c => c.effect === 'held')) held++; if (tells(p).some(ownsCar)) toldAgainst++; }
+  check(held === 40 && toldAgainst === 0, 'a locked fact holds against the sighting, and no intention ever passes the contradicted fact on');
+  // A secret is never chosen as the thing to tell, and its keeper knows it already (no news).
+  let secretTold = 0, otherTold = 0;
+  for (let k = 0; k < 40; k++) { const p = mk('sc' + k, {}, { beliefs: [{ subject: 'player', relation: 'owns', object: 'car', secret: true, confidence: 0.5 }] });
+    p.observe(CARX, { now: 1 }); if (tells(p).some(ownsCar)) secretTold++; if (tells(p).length) otherTold++; }
+  check(secretTold === 0 && otherTold > 0, `a secret is never what an NPC means to tell (it told other things in ${otherTold} of 40 games)`);
+  // forbidFacts masks the fact before scoring: the NPC picks another fact or has nothing to tell.
+  let forbidden = 0;
+  for (let k = 0; k < 40; k++) { const p = mk('ff' + k, { rules: { forbidFacts: [{ relation: 'owns' }] } }); p.observe(CARX, { now: 1 }); if (tells(p).some(i => i.fact?.relation === 'owns')) forbidden++; }
+  check(forbidden === 0, 'a fact the rules forbid is never the one chosen');
+  // A save made under loose rules, loaded into stricter ones: the pending intentions are blocked at the next tick, not sent.
+  const loose = first(60, (k) => { const p = mk('sv' + k); p.observe(CARX, { now: 1 }); return tells(p).length ? p : null; });
+  const saved = JSON.parse(JSON.stringify(loose.exportState())); saved.world = { rules: { forbidActions: ['tell'] } };
+  const strict = new Pulse({ seed: 'x' }); strict.importState(saved);
+  const t = strict.tickAll({ now: 100 });
+  check(t.rose.intentions.blocked.length === 1 && t.rose.intentions.blocked[0].rule === 'forbidActions' && strict.drainEvents().length === 0, "a save's pending tell is checked against the card it is loaded with");
+  // Intentions do not depend on the episode they came from: a tiny episode cap prunes it, and the intention still goes out.
+  const small = first(60, (k) => { const p = mk('ep' + k, {}, { maxEpisodes: 2 }); p.observe(CARX, { now: 1 }); return tells(p).length ? p : null; });
+  for (let h = 2; h < 8; h++) small.observe({ facts: { actor: 'bisi', act: 'wave' }, witnesses: [{ id: 'rose', sure: true }] }, { now: 1 + h / 100, react: false });
+  const tid = tells(small)[0].id;
+  check(episodes(small, 'rose').length === 2 && small.tickAll({ now: 30 }).rose.intentions.emitted.some(e => e.intentionId === tid), 'the episode is pruned (cap 2), the intention still goes out');
+  // canStartConversations: false masks every conversation-starting intention toward the player, scripted or chosen.
+  const shy = mk('cs', { rules: { canStartConversations: false } });
+  check(['seek', 'thank', 'confront', 'ask_for_money'].every(a => shy.intend('rose', { action: a, target: 'player' }, { now: 1 }).rule === 'canStartConversations') &&
+    shy.intend('rose', { action: 'warn', to: 'bisi', fact: { subject: 'player', relation: 'is', object: 'armed' } }, { now: 1 }).ok, 'conversation-starting actions toward the player are refused; warning another NPC is not');
+  // The game's word (system source) settles a fact an NPC meant to pass on: it changes its mind and keeps quiet.
+  const sys = first(60, (k) => { const p = mk('sy' + k); p.observe(CARX, { now: 1 }); return tells(p).some(ownsCar) ? p : null; });
+  sys.inform('rose', { source: 'system', subject: 'player', relation: 'owns', object: 'car', negated: true }, { now: 2 });
+  const st = sys.tickAll({ now: 40 });
+  check(st.rose.intentions.dropped.some(d => d.reason === 'no_longer_believes') && !sys.drainEvents().some(e => e.fact && e.fact.relation === 'owns'), 'a system fact overturns the belief, and the tell is dropped');
+  // Save size: a full set of intentions (5 active + 10 finished) per NPC.
+  const big = mk('size');
+  for (let k = 0; k < 15; k++) { big.intend('rose', { action: 'confront', target: 'n' + k, delay: 0, strength: 0.5 }, { now: k }); if (k < 10) big.tickAll({ now: k + 0.1 }); }
+  const bytes = JSON.stringify(big.exportNpc('rose').intentions).length;
+  check(big.intentions('rose').length === 5 && big.intentions('rose', { status: 'all' }).length === 15 && bytes < 6000, `5 active + 10 finished intentions save in ${bytes} bytes`);
+  console.log(`  intentions in a save: ${bytes} bytes for 5 active + 10 finished`);
 }
 
 console.log(`\n${passed} passed, ${failures} failed`);

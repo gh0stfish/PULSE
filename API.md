@@ -176,7 +176,8 @@ pulse.currentConversation('ava');  pulse.getConversationView('ava', { now });
 pulse.updateEmotion('ava', { type: 'work_pressure', magnitude: 70 }, { now });   // { changes, state }
 pulse.getEmotion('ava', { now });   // { values: {happy: 12, ...}, mood, emotion, intensity, mode, visibility, label }
 pulse.recordEvent('ava', { type: 'good_news', magnitude: 60 }, { now });
-pulse.tick('ava', { now });  pulse.tickAll({ now });   // call as time passes: loneliness grows with absence; overdue promises expire
+pulse.tick('ava', { now });  pulse.tickAll({ now });   // call as time passes: loneliness grows with absence; overdue promises expire;
+                                                         // 3.0: due intentions go out as npc_action events (section 16)
 ```
 
 Stimulus types (built in): `compliment, teased_playful, teased_hurtful, insulted, ignored, gift, favour_received, favour_refused, pressure,
@@ -268,6 +269,7 @@ queued; `pulse.drainEvents()` returns and clears everything not yet collected.
 | `promise_expired` | an open promise passed its due time | `promiseId` |
 | `npc_reaction` | an NPC reacted to an action with a behaviour your game should carry out (`confront`, `report`, `flee`, `thank`) | `action`, `reaction`, `behaviour`, `intensity`, `followUp` |
 | `npc_initiated` | the NPC reached out | `threadId`, `kind` |
+| `npc_action` | 3.0: an NPC's intention fell due at `tick()` and passed the rules (section 16): tell someone, report, avoid, seek, retaliate... | `action`, `intentionId`, `strength`, `to?` (who hears it), `target?`, `fact?`, `about?`, `durationHours?` (avoid), `eventId?`, `late?` and `dueAt?` (caught up after a missed tick) |
 | `conversation_ended` | a conversation finished | `threadId`, `result` |
 
 Threads from your packs can emit any event type of their own (`emit: { type: 'quest_offered', quest: 'wolves' }`); it arrives with
@@ -416,7 +418,9 @@ pulse.observe({
 // -> { eventId, understood: true, facts, witnesses: [{ npcId: 'rose', noticed, chance, source: 'saw', memoryId,
 //      beliefs: [{ subject: 'player', relation: 'owns', object: 'car', confidence: 0.9, change: 'new', rule, ... },
 //                { subject: 'player', relation: 'is', object: 'rich', confidence: 0.27, source: 'inferred', ... }, ...],
-//      contradictions: [], surprise: 0, cornered: false, emotions: {} }, ...] }
+//      contradictions: [], surprise: 0, cornered: false, emotions: {},
+//      reaction: { reaction: 'approve', stance, intensity, behaviour }, felt: { happy: 2.5 }, relationship: 0.8,   // steps 5-7 (section 16)
+//      intention: null | { id, action: 'tell', to: 'bisi', ... }, considered: { T, scores, p, blocked? } }, ...] }
 pulse.inform('bisi', { from: 'rose', subject: 'player', relation: 'owns', object: 'car', tags: ['expensive'] }, { now });   // heard: 0.4 x trust 70 = 0.28
 pulse.beliefs('bisi', { subject: 'player', minConfidence: 0.2 });              // -> beliefs, most certain first
 pulse.believe('mara', { subject: 'victor', relation: 'killed_by', object: 'mara', locked: true });   // a story fact
@@ -435,8 +439,10 @@ pulse.people('bisi');                                                          /
 3. *Memory*: an `episode` memory, with `data.source` (`saw`, or `told` / `heard` and `data.from`) and the facts.
 4. *Belief*: the event rules turn the facts into triples and the belief rules add what follows (below).
 
-`observe()` only perceives, remembers and believes. It does not run reactions, speak or emit events (intentions are build step 3), so it
-cannot carry anything past the rules. A host that calls `react()` for the same act as well gets two memories (a 2.1 one and an episode).
+Then, for each witness who noticed and has facts to go on, steps 5-7 run: it feels, reacts and may form an intention (section 16).
+`observe(event, { now, react: false })` stops after step 4. `observe()` never speaks or emits an event itself: what an NPC means to do goes
+out at `tick()`, checked against the rules, so nothing gets past them. A host that also calls `react()` for the same act counts the act
+twice for that NPC (two relationship changes, two memories); pass `react: false` to `observe()`, or leave that NPC out of its witnesses.
 
 **Event ids.** Give an event your own `id` (any string but PULSE's own form `e12`) and sending it again teaches nobody twice: a witness
 that already holds the episode is reported `{ npcId, duplicate: true }`, and a missed event stays missed. Without an id, every call is new
@@ -507,6 +513,98 @@ are saved compactly (fields at their default, and what an episode's facts give a
 every saved belief is checked on load: a damaged record throws rather than teaching the NPC nonsense. `importNpc` and `importState` also
 refuse a save whose lies the current world's rules (or the save's own card) do not allow. All six methods are bridge methods. Lower-level: `BeliefStore`, `BELIEF_SOURCES`, `BELIEF_LIMITS`, `RELATIONS`, `DEFAULT_IMPLIES`, `eventTriples`, `impliedBy`,
 `learn`, `clashes`, `sourceWeight`, `observeEvent`, `informNpc`, `noticeChance`, `personSalience`, `trustIn`, `PERCEPTION`, `TIES`.
+
+## 16. Intentions and tick() (PULSE 3.0)
+
+The third piece of PULSE 3.0 (`pulse-intentions.mjs`): after a reaction, an NPC may mean to do something about it later, such as telling a
+friend, reporting it, keeping away from you or getting back at you. Each `tick()` sends due intentions to the game as `npc_action` events.
+Build step 3 uses hand-written priors only. Learning from outcomes (`reportOutcome`) is build step 4, and a `tell` reaching its listener is step 5.
+
+```js
+pulse.observe({ facts: { actor: 'player', act: 'arrive', object: 'car', place: 'park', tags: ['vehicle', 'expensive'] },
+  witnesses: [{ id: 'rose', distance: 10 }] }, { now });
+// -> witnesses[0].intention: { id: 'i1', action: 'tell', to: 'bisi', fact: { subject: 'player', relation: 'owns', object: 'car' },
+//      about: 'player', eventId: 'e1', createdAt, dueAt, deadline, strength: 0.52, persistence: 0.5, status: 'pending', why: {...} }
+pulse.intentions('rose');                                     // -> active intentions; { status: 'all' | 'done' | ... } for others
+pulse.tickAll({ now: now + 4 });                              // -> { rose: { brokenPromises: [], intentions: { emitted: [...], waiting, expired, blocked, dropped } } }
+pulse.drainEvents();                                          // -> [{ type: 'npc_action', npcId: 'rose', action: 'tell', to: 'bisi', fact, intentionId: 'i1', ... }]
+const plan = pulse.intend('rose', { action: 'confront', target: 'bisi', strength: 0.8 }, { now });   // a scripted intention, checked against the rules
+pulse.cancelIntention('rose', plan.intention.id, { now });    // -> { ok: true, intention: { ..., status: 'cancelled' } }
+```
+
+**Steps 5-7 in `observe()`**, for every witness who noticed (not the actor itself; text alone gives no reaction until step 8):
+
+5. *Emotion*: 2.1's reaction feelings, felt more strongly when the event knocked down something the NPC believed (up to x1.5 with surprise).
+6. *Reaction*: 2.1 reaction scoring (`react()`'s), from the facts: `act` (a pack action, if one has that id), `tags`, and the optional
+   `facts.morality` (-100..100) and `facts.severity` (0-100). The `target` is the victim when the act is bad and the one helped when it is
+   good. For the player's acts the relationship moves as `react()` moves it. For another NPC's act only feelings change, and the NPC's
+   closeness to that person (`setPerson`) stands in for the relationship: a friend's misdeed is judged more kindly than an enemy's.
+7. *Intention*: the action policy, `score(a) = prior(a | temperament, reaction)`, picks with a seeded softmax
+   `P(a) = e^(score/T) / sum e^(score/T)`, `T = 0.2 + 0.8 x impulsiveness / 100` (impulsive NPCs choose more randomly).
+
+| reaction | follow-through actions it can lead to (base prior) |
+|---|---|
+| approve | tell 0.35 · seek 0.25 · ignore 0.45 |
+| amused | tell 0.45 · ignore 0.5 |
+| indifferent | tell 0.05 · ignore 1 |
+| gleeful | tell 0.6 · ignore 0.3 |
+| grateful | thank 0.8 · seek 0.35 · tell 0.3 · ignore 0.1 |
+| disapprove | tell 0.45 · report 0.3 · avoid 0.3 · warn 0.3 · ignore 0.4 |
+| fearful | avoid 0.7 · flee 0.5 · warn 0.35 · report 0.3 · tell 0.25 · ignore 0.05 |
+| outraged | confront 0.6 · report 0.45 · tell 0.4 · retaliate 0.3 · avoid 0.3 · ignore 0.05 |
+| hurt | avoid 0.6 · tell 0.4 · retaliate 0.25 · confront 0.25 · ignore 0.2 |
+
+Temperament, emotions and beliefs move these. Assertiveness, confidence and anger favour `confront`. Anxiety and shyness favour `avoid`
+(fear also `flee`). Discipline favours `report`. A grudge, anger and little empathy favour `retaliate`. Sociability, being talkative and
+news the NPC has just learned favour `tell`. Empathy favours `warn` and `thank`, and happiness `thank` and `seek`. A stronger feeling means
+more follow-through, and a calm NPC lets more go. A believed-rich target (`(x, is, rich)` at 0.6 or more) makes `ask_for_money` an option
+for an approving, amused, indifferent, gleeful or grateful NPC, likelier with assertiveness and ambition and low empathy. `ignore` is always
+an option and means no intention. The exact table is `INTENTION_PRIORS` and `priorScores()`.
+
+**The rules come first.** Each action is checked against the world's rules toward its target (the actor) or its listener before it is
+scored: a masked action is never scored (`considered.blocked`). `tell` needs a listener: someone the NPC knows (`people`) who is an NPC in
+this game, closest first, never the actor or another witness. It also needs a fact the NPC saw and may say: not worked out, not its secret,
+not against `forbidFacts` or `canLie`. `warn` needs someone close (family, partner, friend, or closeness 60+). The fact passed on is the most
+telling one: a specific rule's fact (owns an expensive car) before the plain act, and where it happened last.
+
+An intention: `{ id, action, target (who it is aimed at), to (who hears it, for tell and warn), fact, about (whose act it was), eventId,
+createdAt, dueAt, deadline, strength (0-1: how much the event mattered and how clearly the NPC chose), persistence (0-1), status,
+durationHours? (avoid), reason?, why: { reaction, stance, intensity, T, p } }`. Status is `pending` (not yet due), `due` (due, waiting),
+`done`, `expired`, `blocked`, `dropped` or `cancelled`.
+
+| temperament | effect |
+|---|---|
+| delay | impulsive NPCs (75+, or `spontaneous`) act at once; `avoid` and `flee` are always at once; otherwise a few hours per action, longer for the unhurried and disciplined, longer still for a `procrastinator`, scaled to the game day |
+| deadline | from when it was formed: `tell` 1 day, `warn` half a day (news goes stale); other goals a day or more, stretched by persistence |
+| persistence | 0.3 + 0.4 x discipline; `grudge_holder` +0.4 for hostile goals (report, confront, retaliate, avoid); `perfectionist` +0.1; `forgetful` -0.3; `procrastinator` -0.1 |
+| grudges | a hostile goal held at persistence 0.8+ is kept alive once past its deadline, a little weaker |
+| forgetting | a `forgetful` NPC drops a third of its intentions (seeded) when they fall due (`reason: 'forgot'`) |
+
+At most 5 intentions are active per NPC. The same goal again (same action, target, listener and fact) reinforces the one held. When all 5
+are held, a stronger newcomer replaces the weakest (`change: 'replaced'`) and a weaker one is not taken up (`change: 'not_taken'`). The last
+10 finished intentions are kept for step 4's `reportOutcome()`. The same event id seen twice forms nothing twice.
+
+**`tick(id, { now, nearby? })` and `tickAll`** (also loneliness and promises, as in 2.1): every due intention is checked against the
+rules once more, as they stand now. For a tell or warn the fact is checked too: `forbidFacts`, the teller's secrets, `canLie`. A refusal
+ends it as `blocked` (with the `rule`), and nothing goes out. An NPC passes on only what it still believes (confidence 0.3 or more), and a
+listener who has left the game drops the intention. `nearby` (`{ npcId: [ids] }` or `(npcId) => [ids]`), when given for an NPC, makes an
+intention aimed at someone wait until they are around. At most 3 NPC-to-NPC tells (`tell`, `warn`) go out per tick (per value of `now`) across all NPCs;
+the rest wait for the next tick. Then the intention is `done` and the game gets an `npc_action` event (section 10) to carry out.
+An intention that no tick saw while it was due (an NPC far away, ticked rarely) catches up at the next tick: it goes out with `late: true`
+and its `dueAt`. One that was due and kept waiting (target away, gossip budget) until its deadline passed expires. The tick
+result for an NPC gains `intentions: { emitted, waiting, expired, blocked, dropped }` only once it has intentions, so a 2.1 game's tick
+results are unchanged.
+
+**`intend(id, { action, target?, to?, fact?, about?, strength? (0-1, default 0.7), delay? (hours), window? (days) }, { now })`** lets the
+game give an NPC an intention (a scripted plan). The actions an intention can hold are `INTENTION_ACTIONS`: tell, warn, report, confront,
+retaliate, avoid, flee, seek, thank, ask_for_money. `tell` and `warn` need `to`, another NPC, and `tell` needs a `fact`. The rules are
+checked first (`{ ok: false, rule, reason }`), and again at the tick. A scripted tell is not dropped when the NPC does not believe its fact: the game chose what it says (the rules still apply). **`cancelIntention(id, intentionId, { now, reason? })`** ends an
+active one. **`intentions(id, { status? })`** lists them. All three are bridge methods.
+
+The save holds each NPC's intentions (active ones and the short history) once it has any, checked on load: an unknown action or status,
+a bad number, a repeated id or more than 5 active throws. Everything is seeded per NPC: the same seed and events give the same intentions
+and events, byte for byte. Lower-level: `INTENTION_ACTIONS`, `INTENTION_PRIORS`, `INTENTION_LIMITS`, `INTENTION_STATUS`, `priorScores`,
+`softmaxPick`, `temperatureOf`, `persistenceOf`, `delayOf`, `listenersOf`.
 
 ## Lower-level modules
 

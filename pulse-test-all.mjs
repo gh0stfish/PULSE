@@ -15,6 +15,7 @@ const jobs = [
   ['content packs, clock, JSON bridge, server', 'pulse-test-content.mjs'],
   ['world card and rules mask (3.0)', 'pulse-test-world.mjs'],
   ['beliefs and observe (3.0)', 'pulse-test-beliefs.mjs'],
+  ['intentions and tick (3.0)', 'pulse-test-intentions.mjs'],
   ['3.0 integration: rules + beliefs end to end', 'pulse-test-integration.mjs'],
   ['documentation snippets', 'pulse-test-docs.mjs'],
   ['example: town reactions', 'examples/town-reactions.mjs'],

@@ -79,10 +79,12 @@ const REACTION_FEEL = {
   approve: { happy: 6 }, amused: { happy: 5, excited: 3 }, gleeful: { happy: 10, excited: 6 }, grateful: { happy: 14, calm: 4 },
   disapprove: { disappointed: 8, frustrated: 4 }, outraged: { angry: 16, frustrated: 6 }, fearful: { anxious: 18, stressed: 6 }, hurt: { sad: 14, angry: 6, disappointed: 6 },
 };
-export function applyReaction(npc, r, now) {
+// opts (3.0): { emotionScale? (surprise makes it felt more strongly), emotionsOnly? (the act was not the player's: only feelings change) }
+export function applyReaction(npc, r, now, { emotionScale = 1, emotionsOnly = false } = {}) {
   const out = acc(), sev = (r.severity ?? 50) / 100, k = r.witnessed === false ? 0.5 : 1;
-  out.relationshipDelta = shiftRelationship(npc, scaleRel(npc, r.stance * 0.045 * (0.5 + sev) * k));
-  if (REACTION_FEEL[r.reaction]) out.emotionChanges = feel(npc, { type: 'reaction:' + r.reaction, effects: REACTION_FEEL[r.reaction] }, Math.min(100, r.intensity * k * 1.2), now);
+  if (!emotionsOnly) out.relationshipDelta = shiftRelationship(npc, scaleRel(npc, r.stance * 0.045 * (0.5 + sev) * k));
+  if (REACTION_FEEL[r.reaction]) out.emotionChanges = feel(npc, { type: 'reaction:' + r.reaction, effects: REACTION_FEEL[r.reaction] }, Math.min(100, r.intensity * k * 1.2 * emotionScale), now);
+  if (emotionsOnly) return out;
   if (r.personal === 'victim' && r.stance < 0) out.trustDelta = shiftTrust(npc, trustDelta(npc, 'rude', r.intensity));
   if (r.reaction === 'grateful') out.trustDelta = shiftTrust(npc, trustDelta(npc, 'helped', r.intensity));
   if (r.reaction !== 'indifferent' || r.severity >= 60) {
