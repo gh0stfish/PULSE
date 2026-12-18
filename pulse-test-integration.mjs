@@ -427,5 +427,36 @@ section('I16. Step 3 with steps 1 and 2: intentions obey the rules and the belie
   console.log(`  intentions in a save: ${bytes} bytes for 5 active + 10 finished`);
 }
 
+section('I17. Step 4 with steps 1-3: learning inside the rules');
+{ let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }, pick = (a) => a[Math.floor(rnd() * a.length)];
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const rules = () => ({ ...(rnd() < 0.5 ? { canStartConversations: false } : {}), ...(rnd() < 0.5 ? { forbidActions: ['confront', 'report', 'retaliate', 'seek', 'tell'].filter(() => rnd() < 0.4) } : {}),
+    ...(rnd() < 0.3 ? { forbidFacts: [{ relation: pick(['owns', 'steal', 'help']) }] } : {}) });
+  const p = new Pulse({ seed: 'learn-fuzz', world: { rules: rules() } });
+  for (const id of ids) p.registerNpc({ id, personality: { impulsiveness: Math.floor(rnd() * 100), assertiveness: Math.floor(rnd() * 100) }, people: Object.fromEntries(ids.filter(o => o !== id).map(o => [o, { closeness: Math.floor(rnd() * 100), tie: pick(['friend', 'coworker']) }])) });
+  let emitted = 0, reported = 0, broken = 0, overCap = 0, considered = 0;
+  for (let h = 0; h < 4000; h++) {
+    const o = p.observe({ facts: { actor: rnd() < 0.7 ? 'player' : pick(ids), act: pick(['steal', 'help', 'shove', 'arrive']), tags: ['crime', 'kindness', 'rudeness', 'vehicle', 'expensive'].filter(() => rnd() < 0.3),
+      morality: Math.round(rnd() * 200 - 100), severity: Math.round(rnd() * 100), ...(rnd() < 0.5 ? { target: pick(ids) } : {}), ...(rnd() < 0.4 ? { object: 'car' } : {}) }, witnesses: ids.filter(() => rnd() < 0.5) }, { now: h / 2 });
+    for (const w of o.witnesses) { const c = w.considered; if (!c) continue; considered++;
+      for (const [a, l] of Object.entries(c.learned ?? {})) if (Math.abs(l) > 0.3 * Math.abs(c.prior[a]) + 1e-9) overCap++; }
+    if (h % 600 === 300) p.setWorld({ rules: rules() });
+    if (h % 2 === 0) { p.tickAll({ now: h / 2 });
+      for (const e of p.drainEvents()) { if (e.type !== 'npc_action') continue; emitted++;
+        if (!p.checkAction(e.action, { target: e.to ?? e.target }).ok || (e.fact && !p.checkLine({ facts: [e.fact] }, { speaker: e.npcId }).ok)) broken++;
+        if (rnd() < 0.7) { const r = p.reportOutcome(e.npcId, e.intentionId, { outcome: Math.round((rnd() * 2 - 1) * 100) / 100, relationship: Math.round(rnd() * 10 - 5) }, { now: h / 2 + 0.1 }); if (r.ok) reported++; } } }
+  }
+  const weightsOk = ids.every(id => Object.values(p.npcs.get(id).learning?.w ?? {}).every(w => w.every(v => v >= -1 && v <= 1)));
+  const driftOk = ids.every(id => Object.values(p.learning(id)?.drift ?? {}).every(v => Math.abs(v) <= 10));
+  check(emitted > 200 && reported > 100 && considered > 2000, `4,000 events: ${considered} choices scored, ${emitted} actions emitted, ${reported} outcomes learned from`);
+  check(broken === 0 && overCap === 0, `zero masked actions or facts emitted (${broken}), the learned part never past 30% of the prior (${overCap})`);
+  check(weightsOk && driftOk, 'every weight stays in -1..1 and no temperament moves more than 10 from birth');
+  const saved = JSON.parse(JSON.stringify(p.exportState())), q = new Pulse({ seed: 'x' }); q.importState(saved);
+  check(same(q.exportState(), saved), 'the whole learned town saves and loads byte for byte');
+  const per = ids.map(id => JSON.stringify(p.exportNpc(id).learning).length);
+  console.log(`  learning state per NPC after 4,000 events: ${Math.min(...per)}-${Math.max(...per)} bytes`);
+  check(Math.max(...per) < 8000, 'the learning state of a busy NPC stays under 8 KB');
+}
+
 console.log(`\n${passed} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);
