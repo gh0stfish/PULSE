@@ -83,7 +83,12 @@ section('Docs6. The API.md 3.0 snippets run as written, and say what they return
   check(r15.ok, 'section 15 snippet runs');
   const bl = r15.pulse.beliefs('bisi', { subject: 'player', relation: 'owns' })[0];
   check(bl && Math.abs(bl.confidence - (0.9 + 0.1 * 0.28)) < 1e-9, 'section 15: bisi saw it (0.9), then heard it at weight 0.4 x trust 70 = 0.28, as the comment says');
-  check(r15.pulse.beliefs('mara', { lockedOnly: true }).length === 1 && JSON.stringify(r15.pulse.people('bisi').rose) === JSON.stringify({ trust: 70, closeness: 60, tie: 'friend' }), 'section 15: locked fact and people as shown'); }
+  check(r15.pulse.beliefs('mara', { lockedOnly: true }).length === 1 && JSON.stringify(r15.pulse.people('bisi').rose) === JSON.stringify({ trust: 70, closeness: 60, tie: 'friend' }), 'section 15: locked fact and people as shown');
+  const s16 = block('16.');
+  check(!!s16, 'API.md section 16 has a code block');
+  const r16 = run(s16, (p) => { p.registerNpc({ id: 'rose', people: { bisi: { closeness: 70, tie: 'friend' } } }); p.registerNpc({ id: 'bisi' }); });
+  check(r16.ok, 'section 16 snippet runs');
+  check(r16.pulse.intentions('rose', { status: 'cancelled' }).length === 1 && r16.pulse.intentions('rose', { status: 'all' }).every(i => i.status !== 'pending' || i.action !== 'confront'), 'section 16: the scripted intention is cancelled as shown'); }
 
 console.log(`\n${passed} passed, ${failures} failed`);
 if (failures) process.exit(1);
