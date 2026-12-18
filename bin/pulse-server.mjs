@@ -2,7 +2,7 @@
 // PULSE server: exposes one Pulse instance over local HTTP or stdin/stdout, so any engine can use it.
 //
 //   node bin/pulse-server.mjs [--port 7777] [--host 127.0.0.1] [--seed my-game] [--pack hyperton] [--pack ./my-pack.mjs]
-//                             [--hours-per-day 24] [--load save.json] [--stdio]
+//                             [--hours-per-day 24] [--world world.json] [--load save.json] [--stdio]
 //
 // HTTP:  POST /rpc  body = { id, method, args } or a batch array  ->  { id, ok, result | error }
 //        GET  /health -> { ok: true, version, packs, npcs }
@@ -19,12 +19,12 @@ import { Pulse, PULSE_VERSION } from '../pulse-sdk.mjs';
 import { createBridge } from '../pulse-bridge.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const args = process.argv.slice(2), opt = { port: 7777, host: '127.0.0.1', seed: 'pulse', packs: [], stdio: false, load: null, hoursPerDay: 24 };
+const args = process.argv.slice(2), opt = { port: 7777, host: '127.0.0.1', seed: 'pulse', packs: [], stdio: false, load: null, world: null, hoursPerDay: 24 };
 for (let i = 0; i < args.length; i++) {
   const a = args[i], v = () => { const x = args[++i]; if (x === undefined) { console.error(`missing value for ${a}`); process.exit(2); } return x; };
   if (a === '--port') opt.port = Number(v()); else if (a === '--host') opt.host = v(); else if (a === '--seed') opt.seed = v();
   else if (a === '--pack') opt.packs.push(v()); else if (a === '--stdio') opt.stdio = true; else if (a === '--load') opt.load = v();
-  else if (a === '--hours-per-day') opt.hoursPerDay = Number(v());
+  else if (a === '--hours-per-day') opt.hoursPerDay = Number(v()); else if (a === '--world') opt.world = v();
   else if (a === '--help' || a === '-h') { console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 13).map(l => l.replace(/^\/\/ ?/, '')).join('\n')); process.exit(0); }
   else { console.error(`unknown option ${a} (try --help)`); process.exit(2); }
 }
@@ -39,7 +39,7 @@ async function loadPack(name) {
 
 const packs = [];
 for (const p of opt.packs) packs.push(await loadPack(p));
-const pulse = new Pulse({ seed: opt.seed, packs, time: { hoursPerDay: opt.hoursPerDay } });
+const pulse = new Pulse({ seed: opt.seed, packs, time: { hoursPerDay: opt.hoursPerDay }, world: opt.world ? JSON.parse(readFileSync(opt.world, 'utf8')) : undefined });
 if (opt.load) pulse.importState(JSON.parse(readFileSync(opt.load, 'utf8')));
 const bridge = createBridge(pulse);
 const log = (...m) => console.error('[pulse]', ...m);   // logs go to stderr so stdout stays clean for stdio mode

@@ -13,6 +13,7 @@ const jobs = [
   ['initiation', 'pulse-test-initiation.mjs'],
   ['SDK, persistence, determinism, migration', 'pulse-test-sdk.mjs'],
   ['content packs, clock, JSON bridge, server', 'pulse-test-content.mjs'],
+  ['world card and rules mask (3.0)', 'pulse-test-world.mjs'],
   ['documentation snippets', 'pulse-test-docs.mjs'],
   ['example: town reactions', 'examples/town-reactions.mjs'],
   ['example: quickstart', 'examples/quickstart.mjs'],
