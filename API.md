@@ -83,7 +83,8 @@ victim? (an NPC id or a name), beneficiary? (an NPC id) }`. An object with the `
 `crowd` (-100..100, how the community sees the player), `selfStanding` (-100..100, how the community sees this NPC), `victimRelation`
 (-100..100, how this NPC feels about the victim), `danger` (0-100); `witnessed` (default `true`; `false` = heard about it, weaker);
 `apply` (default `true`; `false` previews without changing anything); `force` (always speak when `lines > 0`); `playerName`,
-`victimName` (fill `{player}`, `{victim}`); `nonce` (a different roll for the same moment).
+`victimName` (fill `{player}`, `{victim}`); `nonce` (a different roll for the same moment); `eventId` (3.0: the id of the same act
+given to `observe()`, so an NPC reacts to it only once; see "One act, one reaction" in section 15).
 
 Returns:
 
@@ -441,8 +442,27 @@ pulse.people('bisi');                                                          /
 
 Then, for each witness who noticed and has facts to go on, steps 5-7 run: it feels, reacts and may form an intention (section 16).
 `observe(event, { now, react: false })` stops after step 4. `observe()` never speaks or emits an event itself: what an NPC means to do goes
-out at `tick()`, checked against the rules, so nothing gets past them. A host that also calls `react()` for the same act counts the act
-twice for that NPC (two relationship changes, two memories); pass `react: false` to `observe()`, or leave that NPC out of its witnesses.
+out at `tick()`, checked against the rules, so nothing gets past them.
+
+**One act, one reaction (`observe()` and `react()`).** Each NPC should react to an act once. Pick one way per act:
+
+| your game wants | call | what happens |
+|---|---|---|
+| the 3.0 path: beliefs, feelings, reaction, intentions (no spoken line) | `observe(event, { now })` | everything once. **The usual way for a 3.0 game.** |
+| that, plus an on-the-spot spoken line | `react(id, act, { now, lines, eventId })` **first**, then `observe({ id: eventId, ... }, { now })` | `react()` applies the reaction and gives the line. `observe()` then records the episode and beliefs and forms the intention from that reaction, without feeling or applying it again (the witness shows `reactedBy: 'react'`, `felt: {}`, `relationship: 0`) |
+| only the 2.1 reaction, no beliefs or intentions | `react()` (or `reactAll()`) alone | 2.1, unchanged |
+| only what was seen (beliefs, episode), no reaction | `observe(event, { now, react: false })` | steps 1-4. A later `react(..., { eventId })` is that NPC's one reaction |
+
+The `eventId` is what ties the two calls together: your own id (`event.id`) or the one `observe()` returns (`e12`). An NPC that has
+already reacted to that id, in either call, is not moved again. `react()` then returns `{ npcId, eventId, duplicate: true, reactedBy:
+'observe' | 'react', reaction, intensity, stance, lines: [], effects: null, applied: false }`: no line, no `npc_reaction` event, no
+change. So call `react()` before `observe()` if you want its line. `reactAll(ids, act, { eventId })` skips the witnesses that already
+reacted and lets the others react. The note of which of the player's acts an NPC has reacted to is kept for one game day (at most 16) and saved with
+the NPC (`appraised`); it is dropped at the first tick after that.
+
+**Without a shared id PULSE cannot tell that two calls are one act**: `observe(event)` then `react(id, act)` counts it twice for that
+NPC (two relationship changes, two reaction memories). This is how step 3 behaved, and it is kept for compatibility, so always pass the
+`eventId` when you call both. (A 2.1 game that only calls `react()` stores nothing new.)
 
 **Event ids.** Give an event your own `id` (any string but PULSE's own form `e12`) and sending it again teaches nobody twice: a witness
 that already holds the episode is reported `{ npcId, duplicate: true }`, and a missed event stays missed. Without an id, every call is new
@@ -617,7 +637,7 @@ const shove = { facts: { actor: 'player', act: 'shove', target: 'carl', tags: ['
   witnesses: [{ id: 'bo', sure: true }] };                    // bo: assertive and confident, carl's friend
 const it = pulse.observe(shove, { now }).witnesses[0].intention;   // -> { id: 'i1', action: 'confront', target: 'player', dueAt: 7.72, ... }
 pulse.tickAll({ now: it.dueAt });                             // the npc_action event carries intentionId 'i1'; the game plays the scene out
-pulse.reportOutcome('bo', it.id, { outcome: 'failure', relationship: -10 }, { now: it.dueAt + 0.5 });
+pulse.reportOutcome('bo', it.id, { outcome: 'failure', goalMet: false, relationship: -10 }, { now: it.dueAt + 0.5 });
 // -> { ok: true, npcId: 'bo', intentionId: 'i1', reward: { r: -0.545, game: -1, mood: -0.15, goal: 0, eta: 0.0415 },
 //      learned: { before: 0, after: -0.1979 }, felt: { frustrated: 7.7, disappointed: 6.4, angry: 5, ... }, relationship: { player: -10 } }
 pulse.learning('bo');
@@ -635,37 +655,60 @@ each action, each in -1..1. An NPC learns only for actions it has tried, so it s
 the learned part of the chosen action. Masked actions are still never scored, and a learned weight cannot unmask anything.
 
 **`reportOutcome(id, intentionId, result, { now })`** says how an intention the NPC carried out went (`intentionId` is on its `npc_action`
-event). `result` is a number -1..1, a word (`'success'` 1, `'partial'` 0.5, `'neutral'` 0, `'failure'` -1), or
-`{ outcome, goalMet?, relationship? }`:
+event). `result` is a number -1..1, a word (`'success'` 1, `'partial'` 0.5, `'neutral'` 0, `'failure'` -1, or `'not_attempted'`), or
+an object:
 
 | field | meaning |
 |---|---|
 | `outcome` | how it went for the NPC, -1..1 or a word |
-| `goalMet` | did it get what it wanted (default: outcome 0 or better) |
+| `goalMet` | `true` or `false`: did it get what it wanted. Left out, the goal is **not known**: it is left out of the reward, never assumed from the outcome |
 | `relationship` | how the scene changed the NPC's tie to the one it was aimed at, -100..100: the player relationship, or `people` closeness |
+| `attempted` | `false` (or the word `'not_attempted'`): the game could not play it out (the target had gone by the time it got there, the scene never happened). Nothing is felt or learned; no other field may be given |
 
-The NPC feels it (pleased after a success, frustrated and let down after a failure, angry too after a failed `confront` or `retaliate`,
-stronger the further from 0), the tie moves, and it learns. The reward is `r = 0.5 × outcome + 0.3 × change in its mood since it formed
-the intention (÷30) + 0.2 × goal met`, in -1..1. The update is `w_a ← w_a + η (r − r̄) x` and `r̄ ← 0.9 r̄ + 0.1 r`, where r̄ is the NPC's
-running average reward. `η = 0.05 × 0.5..2`, set by how strong its top feeling was when it chose: big moments teach more. Each intention
-is learned from once. Reporting on one that is not `done` gives `{ ok: false, reason: 'the intention was not carried out (blocked)' }`,
-and a second report gives `'already reported'`. A scripted intention (`intend()`) records the outcome and how the NPC felt but teaches
-nothing (`learned: null`): the game chose it, not the NPC. Bad input (an unknown field, outcome out of range) throws.
+The outcome and the goal are separate. The outcome is how it went for the NPC, and it is what the NPC feels: pleased after a success,
+frustrated and let down after a failure, angry too after a failed `confront` or `retaliate`, more strongly the further from 0. The goal
+is whether it got what it wanted. A confrontation can go well (`outcome: 'success'`) and still not get the player to pay back the money
+(`goalMet: false`). The tie moves, and the NPC learns.
 
-**If the game reports nothing**, the NPC works it out itself at `tick()`: a `done` intention at its deadline (and at least a quarter of a
-day after acting) teaches with `r = 0.6 × change in mood + 0.4` (it did what it meant to). An `expired` one (it never got the chance)
-teaches with `0.6 × change in mood`. `blocked`, `dropped` and `cancelled` intentions teach nothing: the rules or the game stopped them.
-The tick result for an NPC with 3.0 state gains `learning: { learned: [{ id, action, r, eta, learned: { before, after }, rbar }],
-consolidated? }`.
+The reward is `r = 0.5 × outcome + 0.3 × change in its mood since it acted (÷30) + 0.2 × goal met`, in -1..1. A part that is not known
+is left out, and the others share its weight: no goal gives `0.625 × outcome + 0.375 × mood`, no outcome `0.6 × mood + 0.4 × goal` (the
+spec's rule), neither the change in mood alone. So a neutral outcome with the goal unknown counts the mood only, never a met goal. The
+update is `w_a ← w_a + η (r − r̄) x` and `r̄ ← 0.9 r̄ + 0.1 r`, where r̄ is the NPC's running average reward. `η = 0.05 × 0.5..2`, set
+by how strong its top feeling was when it chose: big moments teach more. Each intention is learned from once. A report for one that is
+not `done` gives `{ ok: false, reason: 'the intention was not carried out (blocked)' }`, and a second report gives `'already
+reported'`. A scripted intention (`intend()`) records the outcome and how the NPC felt but teaches nothing (`learned: null`): the game
+chose it, not the NPC. Bad input (an unknown field, an outcome out of range, `goalMet` not true or false) throws.
+
+**Only what the NPC actually tried teaches it.** NPCs are not punished for decisions they never had a chance to carry out:
+
+| what happened | status | what it learns |
+|---|---|---|
+| it acted, and the game reported how it went | `done` | from the report (outcome, its mood, the goal if the game knows it) |
+| it acted, and the game reported nothing | `done` | at its deadline (and at least a quarter of a day after acting), from the change in its mood alone: neither the outcome nor the goal is known |
+| it acted late, because nobody ticked it while it was due | `done`, event `late: true` | as any action it took |
+| it went out, but the game could not play it out | `done`, outcome `attempted: false` | nothing (`reportOutcome(..., 'not_attempted')`) |
+| its target or listener was never around before the deadline (`nearby`) | `expired`, `cause: 'target_unavailable'` | nothing |
+| the simulation held it back (the gossip budget) until the deadline | `expired`, `cause: 'delayed'` | nothing |
+| the world rules forbade it when it fell due | `blocked` (`reason`: the rule) | nothing |
+| it forgot, stopped believing what it meant to pass on, its listener left, or a stronger intention replaced it | `dropped` | nothing |
+| the game cancelled it | `cancelled` | nothing |
+
+An expired intention keeps `reason: 'deadline'` (as in step 3) and gains `cause` when PULSE knows why it never went out. The tick
+result for an NPC with 3.0 state gains `learning: { learned: [{ id, action, r, eta, learned: { before, after }, rbar }], skipped?: [{ id,
+action, status, reason, cause? }], consolidated? }`: `skipped` lists the NPC's own choices that ended without teaching it anything.
+A game that knows the NPC could not act after the `npc_action` event went out should report `'not_attempted'`. Otherwise, at the deadline,
+the NPC learns from its own change in mood, which is small when nothing happened.
 
 **The daily pass** (consolidation), run by the first `tick()` of each new game day for each NPC (a long gap catches up at once and is
-reported as `consolidated: { days, beliefs, drift }`):
+reported as `consolidated: { days, beliefs, drift }`). After a long gap each belief fades only for the days it has itself gone
+unrefreshed: one refreshed halfway through a ten-day gap fades five days, one refreshed in the last day not at all. So ticking every day
+or once after the gap gives the same beliefs. The first tick only starts the clock: nothing fades for days before an NPC's first pass.
 
 | what | each day |
 |---|---|
 | learned weights | shrink 1% toward 0: old lessons fade unless repeated |
 | player expectations | counts shrink 5% |
-| beliefs | not refreshed for a day: 2% of the way back toward 0.5, only from above (being left alone never makes a belief surer). Locked facts and the NPC's own lies never move |
+| beliefs | 2% of the way back toward 0.5 for each whole day the belief has gone unrefreshed (seen, told or contradicted again), only from above (being left alone never makes a belief surer). Locked facts and the NPC's own lies never move |
 | temperament | each strong event (a reaction of intensity 70+, or an outcome with \|r\| 0.5+) moves one or two personality values by 0.5, never more than 10 from the values the NPC was born with |
 
 | strong event | temperament drift |

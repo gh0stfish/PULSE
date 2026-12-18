@@ -1,7 +1,8 @@
 // PULSE 3.0 action learning: the learned part of the action policy, player expectations, and the daily consolidation pass.
 //
 //   score(a) = prior(a | temperament, reaction) + clip(w_a . x, +-0.3 |prior(a)|)        (spec, Action policy)
-//   reward r = 0.5 x game outcome + 0.3 x change in the NPC's own mood + 0.2 x goal met   (no outcome: 0.6 mood + 0.4 goal)
+//   reward r = 0.5 x game outcome + 0.3 x change in the NPC's own mood + 0.2 x goal met   (a part not known is left out, the rest
+//   share its weight: no outcome gives 0.6 mood + 0.4 goal)
 //   w_a <- w_a + eta (r - rbar) x,   rbar <- 0.9 rbar + 0.1 r,   eta = 0.05 x (0.5..2 by the NPC's top emotion), each weight in -1..1
 //
 // Once per game day the consolidation pass runs: weights shrink 1% toward 0, expectation counts 5%, beliefs not refreshed that day
@@ -59,10 +60,15 @@ export function learnedTerm(L, action, x, prior) {
   return rd(clamp(dot(w, x), -cap, cap));
 }
 
-// r in -1..1. game: -1..1 or null (the game reported nothing). mood: change in the NPC's mood (-1..1). goal: 1 met, 0 not.
-export function rewardOf({ game = null, mood = 0, goal = 0 }) {
-  const r = game == null ? 0.6 * mood + 0.4 * goal : 0.5 * game + 0.3 * mood + 0.2 * goal;
-  return rd(clamp(r));
+// r in -1..1. game: -1..1, or null when the game reported nothing. mood: change in the NPC's mood (-1..1). goal: 1 met, 0 not met,
+// null not known. A part that is not known is left out and the others share its weight, so nothing unknown counts as a success or a
+// failure: no game outcome gives 0.6 mood + 0.4 goal (the spec's rule), no goal 0.625 outcome + 0.375 mood, neither the mood alone.
+export const REWARD_WEIGHTS = Object.freeze({ game: 0.5, mood: 0.3, goal: 0.2 });
+export function rewardOf({ game = null, mood = 0, goal = null }) {
+  const parts = { game, mood, goal };
+  let sum = 0, weight = 0;
+  for (const [k, w] of Object.entries(REWARD_WEIGHTS)) if (parts[k] != null) { sum += w * parts[k]; weight += w; }
+  return rd(clamp(sum / weight));
 }
 // The bandit update for the action taken. -> { before, after (w . x), delta, rbar }
 export function banditUpdate(L, action, x, r, eta) {
@@ -107,10 +113,14 @@ export function consolidate(npc, days, { now, hoursPerDay = 24 } = {}) {
   for (const k of Object.keys(L.expect.counts)) { L.expect.counts[k] = rd(L.expect.counts[k] * keepE, 3); if (L.expect.counts[k] < 0.01) delete L.expect.counts[k]; }
   L.expect.total = rd(L.expect.total * keepE, 3); if (L.expect.total < 0.01) L.expect.total = 0;
   // Beliefs nobody refreshed fade toward unsure. Only from above: an unsure belief does not grow surer by being left alone.
-  // Locked story facts and the NPC's own lies never move.
+  // Locked story facts and the NPC's own lies never move. Each belief fades for the whole days it has gone unrefreshed, and never for
+  // more days than this pass covers (earlier days were faded by earlier passes): a belief refreshed halfway through a long gap fades for
+  // the half after it, one refreshed within the last day not at all. So ticking daily or after a long gap gives the same confidence.
   if (npc.beliefs) for (const b of npc.beliefs.all()) {
-    if (b.locked || b.isLie || b.confidence <= 0.5 || now - b.updatedAt < hoursPerDay) continue;
-    b.confidence = rd(0.5 + (b.confidence - 0.5) * (1 - LEARNING.beliefDrift) ** days, 6); out.beliefs++;
+    if (b.locked || b.isLie || b.confidence <= 0.5) continue;
+    const stale = Math.min(days, Math.floor((now - b.updatedAt) / hoursPerDay));
+    if (stale < 1) continue;
+    b.confidence = rd(0.5 + (b.confidence - 0.5) * (1 - LEARNING.beliefDrift) ** stale, 6); out.beliefs++;
   }
   // Temperament: each strong event moves a value by at most 0.5, and never more than 10 from its birth value.
   const p = npc.profile.personality;

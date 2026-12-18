@@ -119,7 +119,7 @@ export class Pulse {
   npcIds() { return [...this.npcs.keys()]; }
   _npc(id) { const n = this.npcs.get(id); if (!n) throw new Error(`Unknown NPC ${id}`); return n; }
   // Read-only snapshot (a copy): profile, relationship, flags... Memories are available through recall().
-  getNpc(id) { const n = this._npc(id); const { memory, beliefs, intentions, learning, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length, ...(beliefs ? { beliefCount: n.beliefs.size } : {}), ...(intentions ? { activeIntentions: activeIntentions(n).length } : {}) }; }
+  getNpc(id) { const n = this._npc(id); const { memory, beliefs, intentions, learning, appraised, ...rest } = serializeNpc(n); return { ...rest, memoryCount: n.memory.all().length, ...(beliefs ? { beliefCount: n.beliefs.size } : {}), ...(intentions ? { activeIntentions: activeIntentions(n).length } : {}) }; }
   // Host-owned values: set the relationship the way your game tracks it (PULSE then builds on it).
   setRelationship(id, value, trust) { const n = this._npc(id); n.relationship.value = Math.max(0, Math.min(100, value)); if (trust != null) n.relationship.trust = Math.max(0, Math.min(100, trust)); return { ...n.relationship }; }
   setCircumstances(id, flags) { const c = this._npc(id).circumstances; for (const [k, v] of Object.entries(flags)) { if (v === false || v == null) delete c[k]; else c[k] = v; } return { ...c }; }
@@ -144,9 +144,15 @@ export class Pulse {
   // ---------- reactions: how NPCs respond to what the player DOES ----------
   // action: an action id from your pack, or { type, label?, tags?, morality?, severity?, victim?, beneficiary? }
   // opts: { now, lines? (0-5, default 1), context? ({ crowd, selfStanding, victimRelation, danger } or (npcId) => {...}),
-  //         witnessed? (default true), apply? (default true; false = preview), force?, playerName?, victimName?, nonce? }
+  //         witnessed? (default true), apply? (default true; false = preview), force?, playerName?, victimName?, nonce?,
+  //         eventId? (3.0: the id of the same act given to observe(), so the NPC reacts to it once, whichever call comes first) }
   react(id, action, opts) {
     const npc = this._npc(id), env = this._env(opts);
+    if (opts.eventId != null && (typeof opts.eventId !== 'string' || !opts.eventId.trim())) throw new Error('react: eventId must be a non-empty string');
+    // One act, one reaction: an NPC that already reacted to this event (in observe() or an earlier react()) is not moved again.
+    const prev = opts.eventId != null && opts.apply !== false ? this._appraisal(npc, opts.eventId) : null;
+    if (prev) return { npcId: id, eventId: opts.eventId, duplicate: true, reactedBy: prev.by, reaction: prev.reaction, intensity: prev.intensity, stance: prev.stance,
+      behaviour: null, lines: [], speaks: false, tone: null, followUp: null, effects: null, applied: false };
     const ctx = typeof opts.context === 'function' ? opts.context(id) : (opts.context?.[id] && typeof opts.context[id] === 'object' && !('crowd' in opts.context) ? opts.context[id] : opts.context);
     const r = evaluateReaction(npc, action, { ...opts, now: env.now, context: ctx ?? {} }, { content: this.content, seed: this.seed });
     if (r.followUp && !this.conversations.eligibility(npc, r.followUp, env, 'npc').ok) r.followUp = null;
@@ -161,6 +167,7 @@ export class Pulse {
     let effects = null;
     if (opts.apply !== false) {
       effects = applyReaction(npc, r, env.now);
+      if (opts.eventId != null) this._noteAppraisal(npc, opts.eventId, 'react', r, env.now);
       if (['confront', 'report', 'flee', 'thank'].includes(r.behaviour)) this._emit([{ type: 'npc_reaction', npcId: id, at: env.now, action: r.action, reaction: r.reaction, behaviour: r.behaviour, intensity: r.intensity, followUp: r.followUp }]);
     }
     return json({ ...r, effects: effects && { relationship: effects.relationshipDelta, trust: effects.trustDelta, emotions: effects.emotionChanges }, applied: !!effects, ...(blocked.length ? { blocked } : {}) });
@@ -251,6 +258,7 @@ export class Pulse {
     }
     if (npc.intentions) out.intentions = this._tickIntentions(npc, env, opts);   // 3.0: only NPCs that have intentions; 2.1 results are unchanged
     if (npc.learning || npc.beliefs || npc.intentions) out.learning = this._tickLearning(npc, env);   // 3.0 step 4: outcomes and the daily pass
+    if (npc.appraised) { npc.appraised = npc.appraised.filter(a => a[6] > env.now - this.clock.hoursPerDay); if (!npc.appraised.length) delete npc.appraised; }   // a day's note of acts reacted to
     return out;
   }
   tickAll(opts) { return Object.fromEntries(this.npcIds().map(id => [id, this.tick(id, opts)])); }
@@ -273,7 +281,13 @@ export class Pulse {
         if (INTENTION_ACTIONS[it.action].negative && it.persistence >= 0.8 && (it.renewals ?? 0) < INTENTION_LIMITS.renewals) {
           it.renewals = (it.renewals ?? 0) + 1; it.strength = Math.round(it.strength * 70) / 100;
           it.deadline = Math.round((now + INTENTION_ACTIONS[it.action].window * hpd * it.persistence) * 100) / 100;
-        } else { endIntention(st, it, 'expired', now, 'deadline'); out.expired.push(it.id); continue; }
+        } else {
+          // Why it never went out: its target was not around, or the simulation held it back (the gossip budget). Neither was the NPC's doing.
+          // (reason stays 'deadline', as in step 3; cause says why it never went out, when PULSE knows.)
+          const cause = it.wait === 'not_nearby' ? 'target_unavailable' : it.wait === 'gossip_budget' ? 'delayed' : null;
+          delete it.wait; if (cause) it.cause = cause;
+          endIntention(st, it, 'expired', now, 'deadline'); out.expired.push(it.id); continue;
+        }
       }
       if (now < it.dueAt) continue;
       if (it.status === 'pending') {
@@ -287,32 +301,37 @@ export class Pulse {
       const aim = it.to ?? it.target, c = this._intentionAllowed(npc, it.action, aim, it.fact);
       if (!c.ok) { endIntention(st, it, 'blocked', now, c.rule); out.blocked.push({ id: it.id, action: it.action, rule: c.rule, reason: c.reason }); continue; }
       if (it.to && !this.npcs.has(it.to)) { endIntention(st, it, 'dropped', now, 'listener_gone'); out.dropped.push({ id: it.id, reason: 'listener_gone' }); continue; }
-      if (near && aim != null && !near.includes(aim)) { out.waiting.push({ id: it.id, reason: 'not_nearby' }); continue; }
+      if (near && aim != null && !near.includes(aim)) { it.wait = 'not_nearby'; out.waiting.push({ id: it.id, reason: 'not_nearby' }); continue; }
       const tells = !!INTENTION_ACTIONS[it.action].to;
-      if (tells && this._tells.used >= 3) { out.waiting.push({ id: it.id, reason: 'gossip_budget' }); continue; }
+      if (tells && this._tells.used >= 3) { it.wait = 'gossip_budget'; out.waiting.push({ id: it.id, reason: 'gossip_budget' }); continue; }
       if (tells) this._tells.used++;
       const ev = { type: 'npc_action', npcId: npc.id, at: now, action: it.action, intentionId: it.id, strength: it.strength,
         ...(it.to != null ? { to: it.to } : {}), ...(it.target != null ? { target: it.target } : {}), ...(it.fact ? { fact: { ...it.fact } } : {}),
         ...(it.about != null ? { about: it.about } : {}), ...(it.durationHours != null ? { durationHours: it.durationHours } : {}), ...(it.eventId ? { eventId: it.eventId } : {}),
         ...(late ? { late: true, dueAt: it.dueAt } : {}) };
       if (it.x) it.moodAt = moodNow(npc, now);   // how it feels as it acts: the outcome is measured from here
-      this._emit([ev]); endIntention(st, it, 'done', now); out.emitted.push(json(ev));
+      delete it.wait; this._emit([ev]); endIntention(st, it, 'done', now); out.emitted.push(json(ev));
     }
     return out;
   }
   // Step 4 in tick(): the daily consolidation pass (once per game day; a long gap catches up), and learning from intentions the game
-  // reported nothing about, once the NPC can tell how it went: a done one at its deadline (and at least a quarter day after acting),
-  // an expired one at once. Blocked, dropped and cancelled intentions teach nothing: the rules or the host stopped them, not the choice.
+  // reported nothing about. Only what the NPC actually did teaches it anything:
+  //   done, reported            -> learned at reportOutcome() (reported 'not_attempted': nothing learned)
+  //   done, not reported        -> learned at its deadline (and at least a quarter day after acting) from the change in the NPC's mood;
+  //                                whether it got what it wanted is not known, so the goal is left out of the reward
+  //   expired                   -> nothing: it never went out (its target was not around, or the simulation held it back)
+  //   blocked, dropped, cancelled -> nothing: the rules, the NPC's memory or the game stopped it before it was tried
+  // Those that teach nothing are listed in `skipped`, with why.
   _tickLearning(npc, env) {
-    const now = env.now, day = this.clock.dayOf(now), hpd = this.clock.hoursPerDay, L = ensureLearning(npc, day), out = { learned: [] };
+    const now = env.now, day = this.clock.dayOf(now), hpd = this.clock.hoursPerDay, L = ensureLearning(npc, day), out = { learned: [] }, skipped = [];
     if (L.day == null) L.day = day;
     if (day > L.day) { out.consolidated = consolidate(npc, day - L.day, { now, hoursPerDay: hpd }); L.day = day; }
     for (const it of npc.intentions?.list ?? []) {
       if (!it.x || it.outcome) continue;
-      if (['blocked', 'dropped', 'cancelled'].includes(it.status)) { delete it.x; continue; }
-      if (it.status === 'expired') out.learned.push(this._learnFrom(npc, it, { game: null, goal: 0, now }));
-      else if (it.status === 'done' && now >= Math.max(it.deadline, it.endedAt + hpd / 4)) out.learned.push(this._learnFrom(npc, it, { game: null, goal: 1, now }));
+      if (['expired', 'blocked', 'dropped', 'cancelled'].includes(it.status)) { delete it.x; skipped.push({ id: it.id, action: it.action, status: it.status, reason: it.reason ?? null, ...(it.cause ? { cause: it.cause } : {}) }); continue; }
+      if (it.status === 'done' && now >= Math.max(it.deadline, it.endedAt + hpd / 4)) out.learned.push(this._learnFrom(npc, it, { game: null, goal: null, now }));
     }
+    if (skipped.length) out.skipped = skipped;
     return out;
   }
   // One outcome teaches the NPC: the reward, then the bandit update for the action it chose in the context it chose it in.
@@ -329,21 +348,30 @@ export class Pulse {
 
   // ---------- 17. learning (PULSE 3.0) ----------
   // The game says how an NPC's action went (the intentionId from its npc_action event). result: -1..1, 'success' | 'partial' |
-  //   'neutral' | 'failure', or { outcome, goalMet?, relationship? (how the NPC's tie to the target changed, -100..100) }.
+  //   'neutral' | 'failure', 'not_attempted', or { outcome, goalMet? (left out: not known), relationship? (how the NPC's tie to the
+  //   target changed, -100..100) } or { attempted: false }.
   //   The NPC feels it, the tie moves, and it learns: reward = 0.5 outcome + 0.3 change in its mood + 0.2 goal met.
   reportOutcome(id, intentionId, result, opts) {
     const npc = this._npc(id), env = this._env(opts), it = npc.intentions?.list.find(i => i.id === intentionId);
     if (!it) throw new Error(`reportOutcome: NPC ${id} has no intention ${intentionId} (it may be too old: the last 10 finished are kept)`);
-    const spec = result != null && typeof result === 'object' ? result : { outcome: result };
-    for (const k of Object.keys(spec)) if (!['outcome', 'goalMet', 'relationship'].includes(k)) throw new Error(`reportOutcome: unknown field "${k}"`);
+    const spec = result != null && typeof result === 'object' ? result : result === 'not_attempted' ? { attempted: false } : { outcome: result };
+    for (const k of Object.keys(spec)) if (!['outcome', 'goalMet', 'relationship', 'attempted'].includes(k)) throw new Error(`reportOutcome: unknown field "${k}"`);
+    if (spec.attempted != null && typeof spec.attempted !== 'boolean') throw new Error('reportOutcome: attempted must be true or false');
+    const tried = spec.attempted !== false;
+    if (!tried && (spec.outcome != null || spec.goalMet != null || spec.relationship != null)) throw new Error('reportOutcome: an action that was not attempted has no outcome, goal or relationship change');
     const WORDS = { success: 1, partial: 0.5, neutral: 0, failure: -1 };
     const game = typeof spec.outcome === 'string' ? WORDS[spec.outcome] : spec.outcome;
-    if (!(typeof game === 'number' && game >= -1 && game <= 1)) throw new Error("reportOutcome: outcome must be -1..1 or 'success' | 'partial' | 'neutral' | 'failure'");
-    if (spec.goalMet != null && typeof spec.goalMet !== 'boolean') throw new Error('reportOutcome: goalMet must be true or false');
+    if (tried && !(typeof game === 'number' && game >= -1 && game <= 1)) throw new Error("reportOutcome: outcome must be -1..1 or 'success' | 'partial' | 'neutral' | 'failure' (or 'not_attempted')");
+    if (spec.goalMet != null && typeof spec.goalMet !== 'boolean') throw new Error('reportOutcome: goalMet must be true, false, or left out (not known)');
     if (spec.relationship != null && !(typeof spec.relationship === 'number' && spec.relationship >= -100 && spec.relationship <= 100)) throw new Error('reportOutcome: relationship must be -100..100');
     if (it.status !== 'done') return { ok: false, npcId: id, intentionId, reason: `the intention was not carried out (${it.status})` };
     if (it.outcome) return { ok: false, npcId: id, intentionId, reason: it.outcome.reported ? 'already reported' : 'already learned from (the game reported nothing by its deadline)' };
-    // It feels how it went: pleased, or frustrated and let down (angry too, if it was a fight).
+    // The game could not play it out (the target was gone by the time it got there, the scene never happened): nothing to learn or feel.
+    if (!tried) {
+      delete it.x; it.outcome = { r: null, attempted: false, at: env.now, reported: true };
+      return { ok: true, npcId: id, intentionId, attempted: false, learned: null };
+    }
+    // It feels how it went: pleased, or frustrated and let down (angry too, if it was a fight). This is the outcome, not the goal.
     const hostile = ['confront', 'retaliate'].includes(it.action);
     const effects = game > 0 ? { happy: 10, calm: 4 } : game < 0 ? { frustrated: 10, disappointed: 8, ...(hostile ? { angry: 6 } : {}) } : null;
     const felt = effects ? feel(npc, { type: 'outcome:' + it.action, effects }, Math.round(40 * Math.abs(game)), env.now) : {};
@@ -352,7 +380,8 @@ export class Pulse {
       if (aim === 'player') tie = { player: shiftRelationship(npc, spec.relationship) };
       else if (aim != null && npc.people?.[aim]) { const p = npc.people[aim], b = p.closeness ?? 50; p.closeness = Math.max(0, Math.min(100, Math.round(b + spec.relationship))); tie = { [aim]: p.closeness - b }; }
     }
-    const goal = spec.goalMet != null ? (spec.goalMet ? 1 : 0) : (game >= 0 ? 1 : 0);
+    // Whether it got what it wanted is the game's to say; not said, it is not known (left out of the reward), never assumed.
+    const goal = spec.goalMet == null ? null : spec.goalMet ? 1 : 0;
     if (!it.x) {   // a scripted intention: the game chose it, so there is no choice of the NPC's to learn from
       it.outcome = { r: rewardOf({ game, mood: 0, goal }), game, goal, at: env.now, reported: true, scripted: true };
       return json({ ok: true, npcId: id, intentionId, learned: null, felt, ...(tie ? { relationship: tie } : {}) });
@@ -467,9 +496,31 @@ export class Pulse {
     const r = informNpc(npc, fact == null || typeof fact !== 'object' ? fact : rest, { now: env.now, world: this._world, eventId: eventId ?? 'e' + (this.eventSeq + 1), origins });
     if (!eventId) this.eventSeq++; return json({ ok: true, ...r });
   }
+  // Which of the player's acts an NPC has already reacted to, kept a game day (at most 16): what lets react() and observe() share one
+  // act. Saved compactly: [eventId, 'react' | 'observe', reaction, intensity, stance, severity, at].
+  _appraisal(npc, eventId) {
+    const a = npc.appraised?.find(x => x[0] === eventId);
+    return a ? { id: a[0], by: a[1], reaction: a[2], intensity: a[3], stance: a[4], severity: a[5], at: a[6] } : null;
+  }
+  _noteAppraisal(npc, eventId, by, r, now) {
+    const keep = (npc.appraised ?? []).filter(a => a[0] !== eventId && a[6] > now - this.clock.hoursPerDay);
+    keep.push([eventId, by, r.reaction, r.intensity, r.stance, r.severity ?? 0, now]);
+    npc.appraised = keep.slice(-16);
+  }
   // Steps 5-7 for one witness: emotion (2.1 appraisal, scaled by surprise), reaction (2.1 scoring), intention (the action policy).
   _appraise(npc, { facts, took, eventId, witnesses }, env) {
     if (facts.actor === npc.id) return null;   // its own act: nothing to react to
+    const actor0 = facts.actor, prev = this._appraisal(npc, eventId);
+    if (prev) {
+      // The game already had this NPC react() to this act: it is not felt or applied again. It still saw it (steps 1-4: the episode
+      // and its beliefs) and may mean to do something about it, chosen from the reaction it had.
+      const L = ensureLearning(npc, this.clock.dayOf(env.now)), keys = [facts.act, ...facts.tags];
+      if (actor0 === 'player') countExpect(L, keys);
+      noteStrongReaction(L, prev.reaction, prev.intensity);
+      const intent = this._intend(npc, prev, { facts, took, eventId, witnesses, env });
+      return { reaction: { reaction: prev.reaction, stance: prev.stance, intensity: prev.intensity }, reactedBy: prev.by, felt: {},
+        ...(actor0 === 'player' ? { relationship: 0 } : {}), ...intent };
+    }
     const base = this.content.actions[facts.act], morality = facts.morality ?? base?.morality ?? 0, actor = facts.actor;
     const action = { type: facts.act, tags: facts.tags, ...(facts.morality != null ? { morality: facts.morality } : {}), ...(facts.severity != null ? { severity: facts.severity } : {}),
       ...(facts.target && morality < 0 ? { victim: facts.target } : {}), ...(facts.target && morality > 0 ? { beneficiary: facts.target } : {}) };
@@ -484,6 +535,7 @@ export class Pulse {
     noteStrongReaction(L, r.reaction, r.intensity);
     const scale = 1 + 0.5 * Math.min(1, Math.max(took.surprise ?? 0, expect / LEARNING.surpriseCap));
     const fx = applyReaction(npc, r, env.now, { emotionScale: scale, emotionsOnly: actor !== 'player' });
+    if (actor === 'player') this._noteAppraisal(npc, eventId, 'observe', r, env.now);   // react() is only for the player's acts
     const behaviour = fallbackAction(this._world, r.behaviour, { target: actor });   // rules beat everything, the at-once behaviour too
     const intent = this._intend(npc, r, { facts, took, eventId, witnesses, env });
     return { reaction: { reaction: r.reaction, stance: r.stance, intensity: r.intensity, behaviour, ...(behaviour !== r.behaviour ? { wanted: r.behaviour } : {}) },

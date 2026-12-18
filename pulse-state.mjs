@@ -67,6 +67,7 @@ export function serializeNpc(npc) {
     ...(npc.people && Object.keys(npc.people).length ? { people: npc.people } : {}),
     ...(npc.intentions?.list.length ? { intentions: serializeIntentions(npc.intentions) } : {}),
     ...(npc.learning ? { learning: serializeLearning(npc.learning) } : {}),
+    ...(npc.appraised?.length ? { appraised: npc.appraised } : {}),
   });
 }
 
@@ -97,6 +98,12 @@ export function restoreNpc(data, { now = 0, content = BASE_CONTENT } = {}) {
     npc.learning = restoreLearning(data.learning, `NPC ${npc.id}: learning`);
     // 3.0 temperament drift moves values by half points; the profile loader rounds, so keep the saved values as they are.
     for (const [k, v] of Object.entries(data.profile?.personality ?? {})) if (k in npc.profile.personality && typeof v === 'number' && Number.isFinite(v)) npc.profile.personality[k] = clamp(v);
+  }
+  if (data.appraised != null) {
+    const ok = Array.isArray(data.appraised) && data.appraised.length <= 16 && data.appraised.every(a => Array.isArray(a) && a.length === 7 && typeof a[0] === 'string' &&
+      ['react', 'observe'].includes(a[1]) && typeof a[2] === 'string' && a.slice(3).every(v => typeof v === 'number' && Number.isFinite(v)));
+    if (!ok) throw new Error(`NPC ${npc.id}: appraised must be a list (at most 16) of [eventId, react | observe, reaction, intensity, stance, severity, at]`);
+    npc.appraised = clone(data.appraised);
   }
   if (data.people) npc.people = Object.fromEntries(Object.entries(data.people).map(([o, p]) => [o, normPerson(p, `NPC ${npc.id}: people.${o}`)]));
   return npc;

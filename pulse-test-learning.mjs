@@ -48,6 +48,9 @@ section('L2. The reward (spec, Reward for the action policy)');
 { check(near(rewardOf({ game: -1, mood: -0.2, goal: 0 }), -0.56) && near(rewardOf({ game: 1, mood: 0.5, goal: 1 }), 0.85), 'r = 0.5 x outcome + 0.3 x mood change + 0.2 x goal met');
   check(near(rewardOf({ game: null, mood: 0.5, goal: 1 }), 0.7) && near(rewardOf({ game: null, mood: -0.5, goal: 0 }), -0.3), 'no outcome from the game: its share goes to the other two (0.6 mood + 0.4 goal)');
   check(rewardOf({ game: 1, mood: 1, goal: 1 }) === 1 && rewardOf({ game: -1, mood: -1, goal: 0 }) === -0.8, 'it stays in -1..1');
+  check(near(rewardOf({ game: 1, mood: 0, goal: null }), 0.625) && near(rewardOf({ game: -1, mood: 0.2, goal: null }), -0.55), 'goal not known: left out, outcome and mood share its weight (0.625 / 0.375)');
+  check(near(rewardOf({ game: null, mood: 0.5, goal: null }), 0.5) && near(rewardOf({ game: null, mood: -0.3 }), -0.3), 'neither outcome nor goal known: the change in mood alone');
+  check(rewardOf({ game: 0, mood: 0, goal: null }) === 0 && rewardOf({ game: 0, mood: 0, goal: 1 }) === 0.2 && rewardOf({ game: 0, mood: 0, goal: 0 }) === 0, 'a neutral outcome is not a met goal: unknown stays 0, only a goal the game says was met adds');
   // The spec's example: confronting the player, who shouts back and the relationship drops 10, gives about -0.6.
   const p = toy('ex'); let r = null;
   for (let k = 0; k < 30 && !r; k++) { const w = p.observe(SHOVE(k), { now: k * 72 }).witnesses[0];
@@ -133,7 +136,7 @@ section('L7. Outcomes the game does not report, and what teaches nothing');
   check(!mid.bo.learning.learned.some(l => l.id === w.id) || w.deadline <= w.dueAt + 1, 'not before its deadline (and a quarter day after acting)');
   const t = p.tickAll({ now: w.deadline + 7 });
   const l = t.bo.learning.learned.find(x => x.id === w.id), rec = p.intentions('bo', { status: 'done' }).find(i => i.id === w.id);
-  check(l && rec.outcome.game === null && rec.outcome.goal === 1 && near(l.r, rewardOf({ game: null, mood: rec.outcome.mood, goal: 1 }), 1e-3), 'carried out, no report: r = 0.6 x mood change + 0.4 (goal met)');
+  check(l && rec.outcome.game === null && rec.outcome.goal === null && near(l.r, rec.outcome.mood, 1e-3), 'carried out, no report: neither outcome nor goal is known, so r = the change in mood alone (never assumed a success)');
   check(p.reportOutcome('bo', w.id, 'success', { now: w.deadline + 8 }).reason.includes('already learned'), 'a report after that is too late');
   // expired: the goal was not met
   const q = toy('ex2'); let e = null;
@@ -141,7 +144,9 @@ section('L7. Outcomes the game does not report, and what teaches nothing');
   q.tickAll({ now: e.dueAt, nearby: { bo: [] } });
   const te = q.tickAll({ now: e.deadline + 30, nearby: { bo: [] } });
   const le = te.bo.learning.learned.find(x => x.id === e.id);
-  check(te.bo.intentions.expired.includes(e.id) && le && q.intentions('bo', { status: 'expired' })[0].outcome.goal === 0, 'expired before it could act: learned with the goal not met');
+  const er = q.intentions('bo', { status: 'expired' })[0];
+  check(te.bo.intentions.expired.includes(e.id) && !le && !er.outcome && er.cause === 'target_unavailable' && te.bo.learning.skipped.some(x => x.id === e.id && x.cause === 'target_unavailable'),
+    'expired because its target was never around: nothing learned (it never had the chance), listed as skipped with the cause');
   // blocked by the rules, cancelled, forgotten: nothing learned
   const b = toy('bl'); let bi = null;
   for (let k = 0; k < 30 && !bi; k++) { const o = b.observe(SHOVE(k), { now: k * 72 }).witnesses[0]; if (o.intention && o.intention.dueAt > k * 72) bi = o.intention; }
@@ -308,6 +313,102 @@ section('L15. The game sees intentions, not the learning kept inside them; nudge
   const L = ensureLearning(p.npcs.get('bo'), 0); L.pending = [];
   for (let k = 0; k < 200; k++) p.observe(SHOVE(100 + k), { now: 5 });   // a crowd of strong moments within one day, no tick in between
   check(L.pending.length > 0 && L.pending.length <= LEARNING.pendingMax, `at most ${LEARNING.pendingMax} temperament nudges wait for the daily pass (${L.pending.length})`); }
+
+section('L16. Belief decay follows each belief: how long it has gone unrefreshed, not how long since the last pass');
+{ const D = 24, T = 20 * D, drift = (c, d) => Math.round((0.5 + (c - 0.5) * 0.98 ** d) * 1e6) / 1e6;
+  const town = () => { const q = new Pulse({ seed: 'stale' }); q.registerNpc({ id: 'm' });
+    q.believe('m', { subject: 'well', relation: 'is', object: 'dry', confidence: 0.9 }, { now: 0 });                 // never refreshed
+    q.believe('m', { subject: 'mill', relation: 'is', object: 'closed', confidence: 0.9 }, { now: 0 });
+    q.believe('m', { subject: 'mill', relation: 'is', object: 'closed', confidence: 0.9 }, { now: T - 5 * D });       // refreshed halfway
+    q.believe('m', { subject: 'inn', relation: 'is', object: 'full', confidence: 0.9 }, { now: 0 });
+    q.believe('m', { subject: 'inn', relation: 'is', object: 'full', confidence: 0.9 }, { now: T - 6 });              // refreshed just before
+    q.believe('m', { subject: 'victor', relation: 'killed_by', object: 'mara', locked: true }, { now: 0 });
+    q.believe('m', { subject: 'm', relation: 'works_at', object: 'bank', isLie: true, confidence: 0.8 }, { now: 0 });
+    return q; };
+  const conf = (q, rel, obj, opt = {}) => q.beliefs('m', { relation: rel, object: obj, ...opt })[0].confidence;
+  // One pass covering the last 10 days (the NPC was last consolidated at day 10).
+  const q = town(); ensureLearning(q.npcs.get('m'), 10); const out = consolidate(q.npcs.get('m'), 10, { now: T, hoursPerDay: D });
+  check(conf(q, 'is', 'dry') === Math.round(drift(0.9, 10) * 1e3) / 1e3, `stale for the whole interval: fades all 10 days (${conf(q, 'is', 'dry')})`);
+  check(conf(q, 'is', 'closed') === Math.round(drift(0.9, 5) * 1e3) / 1e3, `refreshed halfway: fades only the 5 days since (${conf(q, 'is', 'closed')}, not ${Math.round(drift(0.9, 10) * 1e3) / 1e3})`);
+  check(conf(q, 'is', 'full') === 0.9, 'refreshed 6 hours before the pass: does not fade');
+  check(conf(q, 'killed_by', 'mara') === 1 && conf(q, 'works_at', 'bank', { includeLies: true }) === 0.8, 'locked facts and lies are unchanged');
+  check(out.beliefs === 2, 'the pass reports the two beliefs that faded');
+  // Never more days than the pass covers: a belief stale for 20 days, in a pass covering 3, fades 3 (the earlier passes faded the rest).
+  const r = town(); ensureLearning(r.npcs.get('m'), 17); consolidate(r.npcs.get('m'), 3, { now: T, hoursPerDay: D });
+  check(conf(r, 'is', 'dry') === Math.round(drift(0.9, 3) * 1e3) / 1e3, 'a pass never fades a belief for more days than it covers');
+  // Through tick(): a game ticked every day and one ticked once after a long gap agree, belief by belief.
+  const play = (daily) => { const g = new Pulse({ seed: 'gap' }); g.registerNpc({ id: 'm' });
+    g.believe('m', { subject: 'well', relation: 'is', object: 'dry', confidence: 0.9 }, { now: 1 });
+    g.believe('m', { subject: 'mill', relation: 'is', object: 'closed', confidence: 0.9 }, { now: 1 });
+    g.believe('m', { subject: 'inn', relation: 'is', object: 'full', confidence: 0.9 }, { now: 1 });
+    g.tick('m', { now: 2 });
+    for (let d = 1; d <= 12; d++) {
+      if (d === 6) g.believe('m', { subject: 'mill', relation: 'is', object: 'closed', confidence: 0.9 }, { now: d * D + 1 });
+      if (d === 12) g.inform('m', { source: 'system', subject: 'inn', relation: 'is', object: 'full' }, { now: d * D - 3 });
+      if (daily || d === 12) g.tick('m', { now: d * D + 2 });
+    }
+    return JSON.stringify(g.beliefs('m').map(b => [b.object, b.confidence]).sort()); };
+  check(play(true) === play(false), `daily ticks and one tick after 12 days give the same beliefs: ${play(false)}`);
+  const first = new Pulse({ seed: 'gap0' }); first.registerNpc({ id: 'm' });
+  first.believe('m', { subject: 'well', relation: 'is', object: 'dry', confidence: 0.9 }, { now: 1 });
+  const t1 = first.tick('m', { now: 30 * D });
+  check(t1.learning.consolidated == null && first.beliefs('m')[0].confidence === 0.9, 'the very first tick only starts the clock: nothing fades for days before the NPC was ever consolidated');
+}
+
+section('L17. Only what the NPC actually tried teaches it: one case each');
+{ // Find the first intention bo chooses itself that passes `ok`, in a fresh toy town.
+  const first = (seed, ok) => { const p = toy(seed); let it = null;
+    for (let k = 0; k < 40 && !it; k++) { const o = p.observe(SHOVE(k), { now: k * 72 }).witnesses[0].intention; if (o && ok(o)) it = o; else if (o) { p.tickAll({ now: k * 72 + 70 }); p.drainEvents(); } }
+    return { p, it, w: () => p.npcs.get('bo').learning?.outcomes ?? 0 }; };   // w(): how many outcomes it has learned from
+  const tried = (o) => o.action === 'confront';
+  // (a) It tried and it failed: the game says so, and it learns that.
+  { const { p, it } = first('case-a', tried); p.tickAll({ now: it.dueAt }); p.drainEvents();
+    const before = p.npcs.get('bo').learning.w.confront ? 1 : 0;
+    const r = p.reportOutcome('bo', it.id, { outcome: 'failure', goalMet: false }, { now: it.dueAt + 0.5 });
+    check(r.ok && r.reward.goal === 0 && r.reward.r < -0.4 && r.learned.after < r.learned.before && before === 0, `(a) attempted and failed: learned, r = ${r.reward.r} (confronting scores lower in this context)`); }
+  // (b) Its target was never around before the deadline: the action never went out.
+  { const { p, it, w } = first('case-b', (o) => o.target === 'player' && o.action !== 'avoid' && o.action !== 'flee');
+    p.tickAll({ now: it.dueAt, nearby: { bo: [] } }); const w0 = w();
+    const t = p.tickAll({ now: it.deadline + 1, nearby: { bo: [] } }), rec = p.intentions('bo', { status: 'all' }).find(i => i.id === it.id);
+    check(rec.status === 'expired' && rec.cause === 'target_unavailable' && rec.reason === 'deadline' && !rec.outcome && w() === w0 && !t.bo.learning.learned.length && t.bo.learning.skipped.some(x => x.id === it.id),
+      '(b) target unavailable until its deadline: expired (cause target_unavailable), no weights move');
+    check(p.reportOutcome('bo', it.id, 'failure', { now: it.deadline + 2 }).ok === false, '(b) and the game cannot report a failure for it'); }
+  // (b2) It went out, but the game could not play it out (the target had gone by then): the game says not_attempted.
+  { const { p, it, w } = first('case-b2', tried); p.tickAll({ now: it.dueAt }); p.drainEvents(); const w0 = w(), ws0 = JSON.stringify(p.npcs.get('bo').learning.w), e0 = JSON.stringify(p.npcs.get('bo').emotions), rel0 = p.npcs.get('bo').relationship.value;
+    const r = p.reportOutcome('bo', it.id, 'not_attempted', { now: it.dueAt + 0.5 }), rec = p.intentions('bo', { status: 'done' }).find(i => i.id === it.id);
+    check(r.ok && r.attempted === false && r.learned === null && rec.outcome.attempted === false && rec.outcome.r === null, "(b2) reported 'not_attempted': recorded as not attempted");
+    check(w() === w0 && JSON.stringify(p.npcs.get('bo').learning.w) === ws0 && JSON.stringify(p.npcs.get('bo').emotions) === e0 && p.npcs.get('bo').relationship.value === rel0, '(b2) no weights move, no feelings, no relationship change');
+    const t = p.tickAll({ now: it.deadline + 30 });
+    check(!t.bo.learning.learned.some(x => x.id === it.id) && p.reportOutcome('bo', it.id, 'failure', { now: it.deadline + 31 }).reason === 'already reported', '(b2) and nothing is learned from it at its deadline either');
+    check(throwsMsg(() => p.reportOutcome('bo', it.id, { attempted: false, outcome: 'failure' }, { now: 1 }), /not attempted has no outcome/), '(b2) not attempted with an outcome is an error'); }
+  // (c) The simulation held it back (the gossip budget was used every tick) until its deadline.
+  { const { p, it, w } = first('case-c', (o) => o.action === 'tell');
+    p._tells = { at: it.dueAt, used: 3 };   // as if other NPCs had already used this tick's 3 tells
+    const t0 = p.tickAll({ now: it.dueAt }), w0 = w();   // (counted after this tick: older intentions may learn in it)
+    check(t0.bo.intentions.waiting.some(x => x.id === it.id && x.reason === 'gossip_budget'), '(c) due, but held back by the gossip budget');
+    const t = p.tickAll({ now: it.deadline + 1 }), rec = p.intentions('bo', { status: 'all' }).find(i => i.id === it.id);
+    check(rec.status === 'expired' && rec.cause === 'delayed' && w() === w0 && t.bo.learning.skipped.some(x => x.id === it.id && x.cause === 'delayed'), '(c) delayed by the simulation past its deadline: expired (cause delayed), nothing learned'); }
+  // (c2) Delayed because nobody ticked the NPC: it catches up late, really goes out, and then teaches as usual.
+  { const { p, it } = first('case-c2', tried); const t = p.tickAll({ now: it.deadline + 1 }), ev = p.drainEvents().find(e => e.intentionId === it.id);
+    check(ev?.late === true && t.bo.intentions.emitted.some(e => e.intentionId === it.id), '(c2) missed ticks: it goes out late');
+    const r = p.reportOutcome('bo', it.id, 'success', { now: it.deadline + 2 });
+    check(r.ok && r.learned.after > r.learned.before, '(c2) it was tried, so its outcome teaches'); }
+  // (d) The rules forbid it by the time it falls due.
+  { const { p, it, w } = first('case-d', (o) => o.dueAt > o.createdAt && o.action !== 'avoid'), w0 = w();
+    p.setWorld({ rules: { forbidActions: [it.action] } });
+    const t = p.tickAll({ now: it.dueAt }), rec = p.intentions('bo', { status: 'all' }).find(i => i.id === it.id);
+    check(rec.status === 'blocked' && w() === w0 && t.bo.learning.skipped.some(x => x.id === it.id && x.status === 'blocked' && x.reason === 'forbidActions'), '(d) blocked by the world rules: nothing learned, skipped with the rule');
+    check(p.reportOutcome('bo', it.id, 'failure', { now: it.dueAt + 1 }).ok === false, '(d) and the game cannot report a failure for it'); }
+  // (e) Goal and outcome are separate: a neutral or good outcome says nothing about the goal unless the game says so.
+  { const r = (goalMet, outcome = 'success') => { const { p, it } = first('case-e', tried); p.tickAll({ now: it.dueAt }); p.drainEvents();
+      return p.reportOutcome('bo', it.id, goalMet === undefined ? outcome : { outcome, goalMet }, { now: it.dueAt + 0.5 }).reward; };
+    const unknown = r(undefined), met = r(true), missed = r(false), neutral = r(undefined, 'neutral');
+    check(unknown.goal === null && neutral.goal === null && met.goal === 1 && missed.goal === 0, 'goalMet left out: the goal is not known (null), for a success or a neutral outcome alike');
+    check(met.r > unknown.r && unknown.r > missed.r, `success with the goal met ${met.r} > goal unknown ${unknown.r} > goal missed ${missed.r}`);
+    check(near(neutral.r, rewardOf({ game: 0, mood: neutral.mood, goal: null }), 1e-3), 'a neutral outcome, goal unknown: only the mood counts, never a met goal');
+    const { p } = first('case-e2', tried);
+    check(throwsMsg(() => p.reportOutcome('bo', 'i1', { outcome: 1, goalMet: 'yes' }, { now: 1 }), /goalMet must be true, false/), 'goalMet must be true or false (or left out)'); }
+}
 
 console.log(`\n${passed} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

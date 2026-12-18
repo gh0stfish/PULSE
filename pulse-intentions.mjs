@@ -217,12 +217,19 @@ export function restoreIntentions(data, where = 'intentions') {
     // step 4: the context it was chosen in, kept until the NPC has learned from how it went
     if (it.x != null && (!Array.isArray(it.x) || !it.x.every(v => typeof v === 'number' && Number.isFinite(v)))) bad(`intention ${it.id}: x must be a list of numbers`);
     for (const f of ['peak', 'moodAt']) if (it[f] != null && !(typeof it[f] === 'number' && Number.isFinite(it[f]))) bad(`intention ${it.id}: ${f} must be a number`);
-    if (it.outcome != null && (typeof it.outcome !== 'object' || !(it.outcome.r >= -1 && it.outcome.r <= 1))) bad(`intention ${it.id}: outcome.r must be -1..1`);
+    if (it.outcome != null) {
+      const o = it.outcome;
+      if (typeof o !== 'object') bad(`intention ${it.id}: outcome must be an object`);
+      if (o.attempted === false ? o.r !== null : !(o.r >= -1 && o.r <= 1)) bad(`intention ${it.id}: outcome.r must be -1..1 (null when not attempted)`);
+      if (o.goal != null && o.goal !== 0 && o.goal !== 1) bad(`intention ${it.id}: outcome.goal must be 0, 1 or null`);
+    }
+    if (it.wait != null && !['not_nearby', 'gossip_budget'].includes(it.wait)) bad(`intention ${it.id}: wait must be not_nearby or gossip_budget`);
+    if (it.cause != null && !['target_unavailable', 'delayed'].includes(it.cause)) bad(`intention ${it.id}: cause must be target_unavailable or delayed`);
   }
   if (data.list.filter(isActive).length > INTENTION_LIMITS.active) bad(`more than ${INTENTION_LIMITS.active} active intentions`);
   return { next: Math.max(data.next, top + 1), list: JSON.parse(JSON.stringify(data.list)) };
 }
 
-// What the host sees of an intention (a copy). The feature vector stays inside (learning() describes what was learned).
-// The game's view of an intention: without the learning context (x, the top feeling and mood when it was formed).
-export const viewIntention = (it) => { if (!it) return it; const { x, peak, moodAt, ...rest } = it; void x, peak, moodAt; return JSON.parse(JSON.stringify(rest)); };
+// What the host sees of an intention (a copy): without the learning context (x, the top feeling and mood when it was formed; learning()
+// describes what was learned) or the tick's note of what it is waiting for (the tick result lists that).
+export const viewIntention = (it) => { if (!it) return it; const { x, peak, moodAt, wait, ...rest } = it; void x, peak, moodAt, wait; return JSON.parse(JSON.stringify(rest)); };
