@@ -106,8 +106,11 @@ function takeIn(npc, ev, env) {
     data: { eventId: ev.eventId, source: ev.source, ...(ev.from ? { from: ev.from } : {}), ...(facts ? { facts: compactFacts(facts) } : {}), ...(ev.fact ? { fact: ev.fact } : {}),
       ...(ev.text && ev.text !== ev.summary ? { text: ev.text } : {}) } });
   const acc = { changes: [], contradictions: [] };
+  // Origins: a sighting is this NPC's own, new evidence (`rose:m12`); a telling carries the origins the teller's knowledge rests on.
+  const origins = ev.origins ?? [`${npc.id}:${m.id}`], claim = !!ev.claim;
   for (const t of triples) learn(npc.beliefs, t, { source: t.source === 'inferred' ? 'inferred' : ev.source, weight: t.source === 'inferred' ? SOURCES.inferred : ev.weight,
-    strength: ev.strength, from: ev.from ?? null, now: env.now, episodeId: m.id, rule: t.rule ?? null, relations: env.world.relations, implies: env.world.implies }, 0, acc);
+    strength: ev.strength, from: ev.from ?? null, now: env.now, episodeId: m.id, rule: t.rule ?? null, relations: env.world.relations, implies: env.world.implies,
+    origins, claim: claim && t.source !== 'inferred' }, 0, acc);
   const feel = feelContradictions(npc, acc.contradictions, env.now);
   return { memoryId: m.id, beliefs: acc.changes, contradictions: acc.contradictions, surprise: feel.surprise, cornered: feel.cornered, emotions: feel.emotions };
 }
@@ -152,20 +155,25 @@ export function observeEvent(event, env) {
 
 // One NPC is told something. fact: { from, subject, relation, object?, negated?, tags?, strength?, source? }
 // Told by the person it is about = 'told' (0.6); anyone else = 'heard' (0.4 x trust in the teller).
+// source 'system' is the game itself (a scripted event, an announcement): no teller, weight 1, bound by no NPC's rules.
+// env.origins: the origin keys this telling carries (the SDK works them out from what the teller knows); default: the teller alone.
 export function informNpc(npc, fact, env) {
   if (!isObj(fact)) throw new Error('inform: expected { from, subject, relation, object? }');
   for (const k of Object.keys(fact)) if (!['from', 'subject', 'relation', 'object', 'negated', 'tags', 'strength', 'source'].includes(k)) throw new Error(`inform: unknown field "${k}"`);
-  if (typeof fact.from !== 'string' || !fact.from) throw new Error('inform: `from` (who says it: an NPC id or player) is required');
+  const system = fact.source === 'system';
+  if (system && fact.from != null) throw new Error("inform: source 'system' is the game itself and takes no `from` (an NPC or the player telling is not the system)");
+  if (!system && (typeof fact.from !== 'string' || !fact.from)) throw new Error("inform: `from` (who says it: an NPC id or player) is required, or source: 'system' for the game itself");
   if (fact.from === npc.id) throw new Error('inform: an NPC cannot tell itself something');
   if (fact.strength != null && !(fact.strength > 0 && fact.strength <= 1)) throw new Error('inform: strength must be above 0, up to 1');
   const t = normTriple(fact), source = fact.source ?? (fact.from === t.subject ? 'told' : 'heard');
-  if (!['told', 'heard', 'saw', 'inferred'].includes(source)) throw new Error(`inform: source must be told, heard, saw or inferred`);
-  const trust = trustIn(npc, fact.from), weight = sourceWeight(source, trust);
+  if (!['told', 'heard', 'saw', 'inferred', 'system'].includes(source)) throw new Error(`inform: source must be told, heard, saw, inferred or system`);
+  const trust = system ? 100 : trustIn(npc, fact.from), weight = sourceWeight(source, trust);
   const what = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' ');
-  const r = takeIn(npc, { facts: null, triples: [{ ...t, rule: null }], source, from: fact.from, weight, strength: fact.strength ?? 1, eventId: env.eventId,
-    importance: Math.round(12 + 30 * Math.max(personSalience(npc, t.subject), personSalience(npc, fact.from) * 0.5)), summary: `${fact.from} said: ${what}`,
+  const r = takeIn(npc, { facts: null, triples: [{ ...t, rule: null }], source, from: fact.from ?? null, weight, strength: fact.strength ?? 1, eventId: env.eventId,
+    origins: env.origins ?? [system ? 'system' : fact.from], claim: !system,   // the game's word is never 'a repeat': it re-establishes
+    importance: Math.round(12 + 30 * Math.max(personSalience(npc, t.subject), system ? 0 : personSalience(npc, fact.from) * 0.5)), summary: episodeSummary({ from: fact.from, source, fact: t }),
     tags: t.tags, subjectOf: t.subject, fact: { subject: t.subject, relation: t.relation, ...(t.object != null ? { object: t.object } : {}), ...(t.negated ? { negated: true } : {}) } }, env);
-  return { eventId: env.eventId, npcId: npc.id, from: fact.from, source, weight: Math.round(weight * 1000) / 1000, ...r };
+  return { eventId: env.eventId, npcId: npc.id, from: fact.from ?? null, source, weight: Math.round(weight * 1000) / 1000, ...r };
 }
 
 export { viewBelief };

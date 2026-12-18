@@ -42,7 +42,7 @@ section('B1. The update rules (spec, Update rules)');
   check(same(s5.serialize(), s4.serialize()) && s5.evidence(t, { source: 'saw', weight: 0.9 }).belief.id === 'b' + (s4._next), 'serialize / restore, ids continue'); }
 
 section('B2. Source weights: saw 0.9, told 0.6, heard 0.4 x trust, worked out 0.3');
-{ check(same(BELIEF_SOURCES, { saw: 0.9, told: 0.6, heard: 0.4, inferred: 0.3, backstory: 1 }), 'weights as in the spec');
+{ check(same(BELIEF_SOURCES, { saw: 0.9, told: 0.6, heard: 0.4, inferred: 0.3, backstory: 1, system: 1 }), 'weights as in the spec (plus system: the game itself)');
   check(near(sourceWeight('heard', 70), 0.28) && near(sourceWeight('heard', 0), 0) && sourceWeight('saw', 0) === 0.9, 'trust only scales heard');
   check(throwsMsg(() => sourceWeight('dreamt'), /unknown source/), 'unknown source refused');
   const p = town();
@@ -67,9 +67,14 @@ section('B3. Worked example: the nice car at the park (spec p.8)');
   const h = p.inform('bisi', { from: 'rose', subject: 'player', relation: 'owns', object: 'car', tags: ['vehicle', 'expensive'] }, { now: 11 });
   check(h.beliefs[0].confidence === 0.28 && h.beliefs[0].from === 'rose', 'Gossip: Bisi hears it from Rose: 0.4 x 0.7 = 0.28');
   check(p.recall('bisi', { now: 11, kinds: ['episode'] })[0].data.from === 'rose', 'second-hand memory tagged with who told her');
-  let days = 0; while (conf(p, 'bisi', 'is', 'rich') < 0.6 && days < 20) { days++; p.observe({ facts: { actor: 'player', act: 'flash', object: 'cash', tags: ['expensive'] }, witnesses: [] }, { now: 12 + days });
-    p.inform('bisi', { from: 'rose', subject: 'player', relation: 'owns', object: 'watch', tags: ['expensive'] }, { now: 12 + days }); }
-  check(conf(p, 'bisi', 'is', 'rich') > 0.6 && days <= 7, `a week of the player flashing money: Bisi's (player, is, rich) climbs past 0.6 (${days} rumours)`); }
+  // Each day Rose sees the player in something expensive, and tells Bisi the player is rich. Every telling rests on a new sighting.
+  let days = 0; while (conf(p, 'bisi', 'is', 'rich') < 0.6 && days < 20) { days++;
+    p.observe({ facts: { actor: 'player', act: 'wear', object: 'watch ' + days, tags: ['expensive'] }, witnesses: [{ id: 'rose', sure: true }] }, { now: 12 + days });
+    p.inform('bisi', { from: 'rose', subject: 'player', relation: 'is', object: 'rich' }, { now: 12 + days }); }
+  check(conf(p, 'bisi', 'is', 'rich') > 0.6 && days <= 7, `a week of the player flashing money: Bisi's (player, is, rich) climbs past 0.6 (${days} rumours)`);
+  const said = conf(p, 'bisi', 'is', 'rich');
+  for (let i = 0; i < 5; i++) check(p.inform('bisi', { from: 'rose', subject: 'player', relation: 'is', object: 'rich' }, { now: 30 + i }).beliefs[0].change === 'repeated', 'Rose saying it again with nothing new to go on is a repeat');
+  check(conf(p, 'bisi', 'is', 'rich') === said, '...and repeats move nothing'); }
 
 section('B4. Locked facts hold');
 { const p = town();

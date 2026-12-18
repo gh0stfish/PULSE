@@ -138,10 +138,53 @@ section('I7. A belief changes after news from a trusted source');
   const r = p.inform('bisi', { from: 'rose', ...said('ben', 'works_at', 'bakery') }, { now: 2 });
   check(r.contradictions[0].effect === 'dropped' && near(belief(p, 'bisi', 'ben', 'works_at', 'bakery').confidence, 0.36), 'rose (trust 90) says otherwise: the weak rumour is dropped, hers replaces it');
   p.setPerson('bisi', 'carl', { trust: 100 });
-  p.inform('bisi', { from: 'carl', ...said('ben', 'works_at', 'mill') }, { now: 3 });
+  check(p.inform('bisi', { from: 'carl', ...said('ben', 'works_at', 'mill') }, { now: 3 }).beliefs[0].change === 'repeated' && near(belief(p, 'bisi', 'ben', 'works_at', 'bakery').confidence, 0.36),
+    'carl repeating his overturned claim, with nothing new, is a repeat: trusting him more does not revive it');
+  p.observe({ facts: { actor: 'ben', act: 'works_at', place: 'mill' }, witnesses: [{ id: 'carl', sure: true }] }, { now: 3.5 });   // carl sees for himself
+  p.inform('bisi', { from: 'carl', ...said('ben', 'works_at', 'mill') }, { now: 4 });
   const both = p.beliefs('bisi', { subject: 'ben', relation: 'works_at' });
-  check(both.find(b => b.object === 'bakery').confidence < 0.36 && both.some(b => b.object === 'mill' && near(b.confidence, 0.4)), 'once bisi trusts carl fully, his word counts for more and casts doubt on the bakery');
+  check(both.find(b => b.object === 'bakery').confidence < 0.36 && both.some(b => b.object === 'mill' && near(b.confidence, 0.4)), 'once carl has new grounds, his word (now trusted fully) counts and casts doubt on the bakery');
   check(near(p.inform('bisi', { from: 'rose', ...said('ben', 'owns', 'dog') }, { now: 4 }).weight, 0.36), 'the weight is reported on every telling');
+}
+
+section('I7b. Repeated claims are not corroboration (decision 3)');
+{ const p = town();
+  p.registerNpc({ id: 'dan', people: { rose: { trust: 90 }, bisi: { trust: 90 }, carl: { trust: 90 } } });
+  p.observe({ facts: { actor: 'ben', act: 'owns', object: 'boat' }, witnesses: [{ id: 'rose', sure: true }] }, { now: 1 });
+  const first = p.inform('dan', { from: 'rose', ...said('ben', 'owns', 'boat') }, { now: 2 });
+  check(first.beliefs[0].change === 'new' && near(first.beliefs[0].confidence, 0.36), 'rose, who saw it, tells dan: 0.4 x 0.9');
+  check(p.inform('dan', { from: 'rose', ...said('ben', 'owns', 'boat') }, { now: 3 }).beliefs[0].change === 'repeated', 'rose telling dan again is a repeat');
+  p.inform('bisi', { from: 'rose', ...said('ben', 'owns', 'boat') }, { now: 4 });
+  const echo = p.inform('dan', { from: 'bisi', ...said('ben', 'owns', 'boat') }, { now: 5 });
+  check(echo.beliefs[0].change === 'repeated' && near(belief(p, 'dan', 'ben', 'owns', 'boat').confidence, 0.36), "bisi passing on rose's story is the same origin coming round: no corroboration");
+  check(p.inform('rose', { from: 'dan', ...said('ben', 'owns', 'boat') }, { now: 6 }).beliefs[0].change === 'repeated', "and telling rose her own story back is a repeat for her too");
+  p.observe({ facts: { actor: 'ben', act: 'owns', object: 'boat' }, witnesses: [{ id: 'carl', sure: true }] }, { now: 7 });
+  const indep = p.inform('dan', { from: 'carl', ...said('ben', 'owns', 'boat') }, { now: 8 });
+  check(indep.beliefs[0].change === 'stronger' && near(belief(p, 'dan', 'ben', 'owns', 'boat').confidence, 0.36 + 0.64 * 0.36), 'carl, who saw it himself, is independent corroboration');
+  p.observe({ facts: { actor: 'ben', act: 'owns', object: 'boat' }, witnesses: [{ id: 'rose', sure: true }] }, { now: 9 });
+  check(p.inform('dan', { from: 'rose', ...said('ben', 'owns', 'boat') }, { now: 10 }).beliefs[0].change === 'stronger', 'rose seeing it again gives her something new to say, and it counts');
+  check(p.inform('dan', { from: 'rose', ...said('ben', 'owns', 'boat', true) }, { now: 11 }).ok && p.inform('dan', { from: 'player', ...said('ben', 'owns', 'boat', true) }, { now: 12 }).beliefs[0].change !== 'repeated',
+    'a different claim, or a different teller, is not a repeat');
+  const c1 = belief(p, 'dan', 'ben', 'owns', 'boat').confidence;
+  check(p.inform('dan', { from: 'player', ...said('ben', 'owns', 'boat', true) }, { now: 13 }).beliefs[0].change === 'repeated' && belief(p, 'dan', 'ben', 'owns', 'boat').confidence === c1, 'a repeated denial adds no new doubt either');
+  const v = belief(p, 'dan', 'ben', 'owns', 'boat');
+  check(Array.isArray(v.origins) && v.origins.some(k => k.startsWith('rose:')) && v.origins.some(k => k.startsWith('carl:')), 'beliefs() shows the origins a belief rests on');
+  const q = new Pulse({ seed: 'x' }); q.importState(p.exportState());
+  check(q.inform('dan', { from: 'carl', ...said('ben', 'owns', 'boat') }, { now: 14 }).beliefs[0].change === 'repeated', 'origins are kept in the save');
+}
+
+section('I7c. The game itself can establish facts (decision 4)');
+{ const p = town({ rules: { forbidActions: ['tell'], forbidFacts: [{ relation: 'killed_by' }] } });
+  p.believe('rose', { ...said('mara', 'alive', null, false), locked: true });
+  check(p.inform('bisi', { from: 'rose', ...said('mara', 'killed_by', 'bob') }, { now: 1 }).ok === false, 'an NPC passing it on is still bound by the rules');
+  const sys = p.inform('bisi', { source: 'system', ...said('mara', 'killed_by', 'bob') }, { now: 2 });
+  check(sys.ok && sys.source === 'system' && sys.from === null && belief(p, 'bisi', 'mara', 'killed_by', 'bob').confidence === 1, "source: 'system' (the game) establishes it at weight 1, past the NPC communication rules");
+  check(episodes(p, 'bisi').some(e => e.data.source === 'system' && e.summary === 'known: mara killed_by bob'), 'it is remembered as something the NPC simply knows');
+  p.inform('bisi', { from: 'player', ...said('mara', 'killed_by', 'carl') }, { now: 3 });
+  check(p.inform('bisi', { source: 'system', ...said('mara', 'killed_by', 'bob') }, { now: 4 }).beliefs[0].change !== 'repeated' && belief(p, 'bisi', 'mara', 'killed_by', 'bob').confidence > 0.9, "the game's word is never a repeat: it re-establishes the fact");
+  check(p.inform('rose', { source: 'system', ...said('mara', 'alive', null, true) }, { now: 5 }).contradictions[0].effect === 'held', 'it still cannot move a locked story fact');
+  check(throwsMsg(() => p.inform('bisi', { source: 'system', from: 'rose', ...said('a', 'b', 'c') }, { now: 6 }), /takes no `from`/), "an NPC cannot claim to be the system");
+  check(throwsMsg(() => p.inform('bisi', { ...said('a', 'b', 'c') }, { now: 6 }), /source: 'system'/), 'with no teller and no system source, inform says what it needs');
 }
 
 section('I8. A forbidden action is blocked wherever it would happen');

@@ -11,13 +11,18 @@
 //   contradicting:     c <- c x (1 - w x strength); below 0.1 the belief is dropped, and the new evidence can take its place
 // A lie is never dropped: contradicting evidence wears its cover down instead, and the NPC is cornered (the FactTrack idea).
 //
+// Independent evidence only: each piece of evidence carries origin keys (who first had it, and on what grounds: 'rose:m12' is Rose's
+// sighting in memory m12). A belief remembers the origins behind it (`origins`) and against it (`against`). A claim whose origins are all
+// already counted, either way, is a repeat (change 'repeated') and moves nothing: the same teller saying it again, or the same story
+// coming round through someone else. Once the teller has new grounds (a new sighting), what they say carries a new origin and counts.
+//
 // Imply rules are small authored rules, plain data: event rules turn an event's facts into triples (arriving in a vehicle -> owns it),
 // belief rules turn a belief into another, worked out at 0.3 x the premise's confidence (owns something expensive -> is rich).
 // No randomness, no clock of its own: the host's `now` is passed in.
 
 export const BELIEF_VERSION = 2;   // 2: compact records (default fields left out); version 1 records still restore
-export const SOURCES = Object.freeze({ saw: 0.9, told: 0.6, heard: 0.4, inferred: 0.3, backstory: 1 });
-export const BELIEF_LIMITS = Object.freeze({ cap: 300, dropBelow: 0.1, minNew: 0.01, implyDepth: 2 });
+export const SOURCES = Object.freeze({ saw: 0.9, told: 0.6, heard: 0.4, inferred: 0.3, backstory: 1, system: 1 });   // system: the game itself (scripted events)
+export const BELIEF_LIMITS = Object.freeze({ cap: 300, dropBelow: 0.1, minNew: 0.01, implyDepth: 2, origins: 12 });
 
 // Exclusive relations hold one object at a time: evidence for a new object contradicts the old one. Others can hold many.
 export const RELATIONS = Object.freeze({
@@ -135,21 +140,28 @@ export class BeliefStore {
   }
   remove(id) { const i = this._list.findIndex(b => b.id === id); if (i < 0) return false; this._list.splice(i, 1); return true; }
 
-  // New evidence for a triple. opts: { source, weight (from sourceWeight), strength? (0-1, default 1), from?, now, episodeId?, rule?, relations? }
-  // -> { belief (the supported one, or null), change: new|stronger|unchanged|discounted|ignored, contradictions: [...] }
+  // New evidence for a triple. opts: { source, weight (from sourceWeight), strength? (0-1, default 1), from?, now, episodeId?, rule?, relations?,
+  //   origins? (origin keys behind this evidence), claim? (true for something told: a repeat of counted origins then changes nothing) }
+  // -> { belief (the supported one, or null), change: new|stronger|unchanged|discounted|ignored|repeated, contradictions: [...] }
   evidence(t, opts) {
     const n = normTriple(t), relations = opts.relations ?? RELATIONS, ws = clamp01(opts.weight * (opts.strength ?? 1)), now = opts.now ?? 0;
-    const contradictions = [];
+    const keys = [...new Set(opts.origins ?? [])], claim = !!opts.claim && keys.length > 0;
+    if (claim) {   // a claim already counted, for or against, is a repeat: no new support, no new doubt
+      const here = this.find(n), seen = new Set([...(here?.origins ?? []), ...this._list.filter(x => clashes(n, x, relations)).flatMap(x => x.against ?? [])]);
+      if (keys.every(k => seen.has(k))) return { belief: here, change: 'repeated', contradictions: [] };
+    }
+    const contradictions = [], overturned = [];
     let knowsOtherwise = false, stillDoubts = false;
     for (const b of this._list.filter(x => clashes(n, x, relations))) {
       const before = b.confidence, row = { beliefId: b.id, subject: b.subject, relation: b.relation, object: b.object, negated: b.negated, before: r3(before) };
       if (b.locked && !b.isLie) { knowsOtherwise = true; contradictions.push({ ...row, after: r3(before), effect: 'held', locked: true }); continue; }
       b.confidence = before * (1 - ws); b.updatedAt = now;
+      if (keys.length) b.against = addKeys(b.against, keys);
       if (b.isLie) {                                    // the NPC's own story is being picked apart
         if (b.confidence < BELIEF_LIMITS.dropBelow && !b.exposed) { b.exposed = true; b.exposedAt = now; }
         contradictions.push({ ...row, after: r3(b.confidence), effect: b.exposed ? 'exposed' : 'weakened', ownLie: true }); continue;
       }
-      if (b.confidence < BELIEF_LIMITS.dropBelow) { this.remove(b.id); contradictions.push({ ...row, after: 0, effect: 'dropped' }); }
+      if (b.confidence < BELIEF_LIMITS.dropBelow) { this.remove(b.id); overturned.push(...(b.origins ?? [])); contradictions.push({ ...row, after: 0, effect: 'dropped' }); }
       else { contradictions.push({ ...row, after: r3(b.confidence), effect: 'weakened' }); if (b.confidence >= ws) stillDoubts = true; }
     }
     if (knowsOtherwise || stillDoubts) return { belief: null, change: 'discounted', contradictions };
@@ -162,7 +174,9 @@ export class BeliefStore {
     } else {
       if (ws < BELIEF_LIMITS.minNew) return { belief: null, change: 'ignored', contradictions };
       b = this._make(n, { source: opts.source, from: opts.from ?? null, now }); b.confidence = ws; b.rule = opts.rule ?? null; this._list.push(b); change = 'new';
+      if (overturned.length) b.against = addKeys(b.against, overturned);   // the story it replaced stays counted: repeating it is not new
     }
+    if (keys.length) b.origins = addKeys(b.origins, keys);
     if (opts.episodeId && !b.episodes.includes(opts.episodeId)) { b.episodes.push(opts.episodeId); if (b.episodes.length > 5) b.episodes.shift(); }
     this._enforceCap(b.id);
     return { belief: this.get(b.id), change, contradictions };
@@ -202,8 +216,11 @@ export class BeliefStore {
   }
 }
 
+// Origin keys, newest last, at most BELIEF_LIMITS.origins of them.
+function addKeys(list, keys) { const out = (list ?? []).filter(k => !keys.includes(k)); out.push(...keys); return out.slice(-BELIEF_LIMITS.origins); }
+
 // Defaults a compact record leaves out (see serialize()).
-const BELIEF_DEFAULTS = { object: null, negated: false, from: null, locked: false, isLie: false, tags: [], evidence: 1, episodes: [], rule: null };
+const BELIEF_DEFAULTS = { object: null, negated: false, from: null, locked: false, isLie: false, tags: [], evidence: 1, episodes: [], rule: null, origins: [], against: [] };
 function compactBelief(b) {
   const o = {};
   for (const [k, v] of Object.entries(b)) {
@@ -224,6 +241,7 @@ function expandBelief(r, i) {
   const b = { id: r.id, subject: n.subject, relation: n.relation, object: n.object, negated: n.negated, confidence: r.confidence, source: r.source ?? 'backstory',
     from: r.from ?? null, locked: !!r.locked, isLie: !!r.isLie, tags: n.tags, firstAt: r.firstAt ?? 0, updatedAt: r.updatedAt ?? r.firstAt ?? 0,
     evidence: Number.isInteger(r.evidence) ? r.evidence : 1, episodes: Array.isArray(r.episodes) ? r.episodes.map(String) : [], rule: r.rule ?? null };
+  for (const k of ['origins', 'against']) if (r[k] != null) { if (!Array.isArray(r[k]) || r[k].some(x => typeof x !== 'string')) throw new Error(`${at}: ${k} must be a list of strings`); if (r[k].length) b[k] = [...r[k]]; }
   if (r.secret) b.secret = true;
   if (r.isLie && r.exposed) { b.exposed = true; if (r.exposedAt != null) b.exposedAt = r.exposedAt; }
   return b;
@@ -232,7 +250,7 @@ function expandBelief(r, i) {
 // A plain, rounded copy for callers.
 export const viewBelief = (b) => b && ({ id: b.id, subject: b.subject, relation: b.relation, object: b.object, negated: b.negated, confidence: r3(b.confidence),
   source: b.source, from: b.from, locked: b.locked, isLie: b.isLie, secret: !!b.secret, ...(b.isLie ? { exposed: !!b.exposed } : {}), tags: [...b.tags], firstAt: b.firstAt,
-  updatedAt: b.updatedAt, evidence: b.evidence, episodes: [...b.episodes], rule: b.rule });
+  updatedAt: b.updatedAt, evidence: b.evidence, episodes: [...b.episodes], origins: [...(b.origins ?? [])], rule: b.rule });
 
 // ---------- imply rules ----------
 const read = (tpl, vals) => { if (tpl == null) return null; for (const part of String(tpl).split('|')) { if (!part.startsWith('$')) return part; const v = vals[part.slice(1)]; if (v != null && v !== '') return v; } return null; };
@@ -280,7 +298,8 @@ export function learn(store, triple, opts, depth = 0, acc = { changes: [], contr
   if (r.belief && (r.change === 'new' || r.change === 'stronger' || r.change === 'unchanged') && depth < BELIEF_LIMITS.implyDepth) {
     for (const t of impliedBy(r.belief, opts.implies ?? [])) {
       const same = t.source === 'same';
-      learn(store, t, { ...opts, rule: t.rule, source: same ? opts.source : 'inferred', weight: same ? opts.weight : SOURCES.inferred, strength: same ? opts.strength ?? 1 : r.belief.confidence }, depth + 1, acc);
+      learn(store, t, { ...opts, rule: t.rule, source: same ? opts.source : 'inferred', weight: same ? opts.weight : SOURCES.inferred, strength: same ? opts.strength ?? 1 : r.belief.confidence,
+        claim: same ? opts.claim : false }, depth + 1, acc);   // worked out from the premise, so it rests on the premise's origins
     }
   }
   return acc;

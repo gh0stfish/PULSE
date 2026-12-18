@@ -284,20 +284,27 @@ export class Pulse {
   // Someone tells an NPC something. fact: { from (NPC id or 'player'), subject, relation, object?, negated?, tags?, strength?, source? }
   //   fact.id (optional): as observe's event id. A teller who is an NPC must be allowed to say it: the 'tell' action, the world's
   //   forbidFacts, its own secrets and canLie are checked first; refused -> { ok: false, rule, reason } and the listener learns nothing.
+  //   source: 'system' (and no `from`) is the game itself, for scripted events: weight 1, and no NPC's rules apply (locked facts still hold).
+  //   A claim whose origins the listener has already counted is a repeat (change 'repeated') and moves nothing.
   inform(id, fact, opts) {
     const npc = this._npc(id), env = this._env(opts);
     const { id: own, ...rest } = fact && typeof fact === 'object' ? fact : { id: undefined };
     const eventId = eventIdOf(own, 'inform');
+    if (rest.source === 'system' && rest.from != null) throw new Error("inform: source 'system' is the game itself and takes no `from` (an NPC or the player telling is not the system)");
     if (rest.from && rest.from !== 'player' && !this.npcs.has(rest.from)) throw new Error(`inform: unknown teller ${rest.from}`);
     if (eventId && hasEpisode(npc, eventId)) return { ok: true, eventId, npcId: id, from: rest.from, duplicate: true };
+    let origins;
     if (rest.from && rest.from !== 'player' && rest.subject != null && rest.relation != null) {
       const teller = this.npcs.get(rest.from), fact3 = { subject: rest.subject, relation: rest.relation, object: rest.object, negated: rest.negated };
       let c = checkAction(this._world, 'tell', { target: id });
       if (c.ok) c = checkLine(this._world, { facts: [fact3] });
       if (c.ok) c = this._speakerFacts(teller, [fact3]);
       if (!c.ok) return { ok: false, npcId: id, from: rest.from, rule: c.rule, reason: c.reason };
+      // What the teller's word rests on: the origins of its own belief (its sightings, who told it), or just itself.
+      const held = teller.beliefs?.find(fact3);
+      origins = held?.origins?.length ? [...held.origins] : [rest.from];
     }
-    const r = informNpc(npc, fact == null || typeof fact !== 'object' ? fact : rest, { now: env.now, world: this._world, eventId: eventId ?? 'e' + (this.eventSeq + 1) });
+    const r = informNpc(npc, fact == null || typeof fact !== 'object' ? fact : rest, { now: env.now, world: this._world, eventId: eventId ?? 'e' + (this.eventSeq + 1), origins });
     if (!eventId) this.eventSeq++; return json({ ok: true, ...r });
   }
   // Put a belief in directly: backstory, a story fact (locked), or a cover story (isLie). spec: { subject, relation, object?, negated?,

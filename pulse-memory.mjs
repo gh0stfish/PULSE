@@ -49,7 +49,7 @@ export const EPISODE_CAP = 200;
 export function episodeSummary(data = {}) {
   const f = data.facts, t = data.fact;
   if (f) return [f.actor, f.act, f.object, f.target && `-> ${f.target}`, f.place && `at ${f.place}`].filter(Boolean).join(' ');
-  if (t) return `${data.from} said: ${[t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' ')}`;
+  if (t) { const what = [t.subject, t.negated ? 'not' : null, t.relation, t.object].filter(Boolean).join(' '); return data.source === 'system' ? `known: ${what}` : `${data.from} said: ${what}`; }
   return null;
 }
 const episodeSubject = (d) => d.facts?.actor ?? d.fact?.subject ?? 'world';
